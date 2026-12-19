@@ -1,0 +1,11 @@
+[package]
+name = "isogi-store-online"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+isogi-core = { path = "../core" }
+isogi-engine = { path = "../engine" }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "json"] }

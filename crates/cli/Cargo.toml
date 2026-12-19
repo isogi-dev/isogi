@@ -1,0 +1,12 @@
+[package]
+name = "isogi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+isogi-core = { path = "../core" }
+isogi-server = { path = "../server" }
+isogi-store-offline = { path = "../store-offline" }
+isogi-store-online = { path = "../store-online" }
+tokio = { version = "1", features = ["full"] }

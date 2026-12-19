@@ -1,0 +1,254 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{FsError, FsResult};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FeatureConfig {
+    pub project: String,
+    pub entities: Vec<EntityConfig>,
+    pub feature_views: Vec<FeatureViewConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EntityConfig {
+    pub name: String,
+    #[serde(default = "default_entity_type")]
+    pub value_type: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FeatureViewConfig {
+    pub name: String,
+    pub entity: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default = "default_tile_size")]
+    pub tile_size: String,
+    pub features: Vec<FeatureSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FeatureSpec {
+    pub name: String,
+    pub aggregation: AggregationKind,
+    #[serde(default = "default_field")]
+    pub field: String,
+    pub window: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AggregationKind {
+    Sum,
+    Count,
+    Avg,
+}
+
+fn default_entity_type() -> String {
+    "string".to_string()
+}
+
+fn default_tile_size() -> String {
+    "1m".to_string()
+}
+
+fn default_field() -> String {
+    "value".to_string()
+}
+
+impl FeatureConfig {
+    pub fn from_yaml_str(raw: &str) -> FsResult<Self> {
+        let cfg: Self = serde_yaml::from_str(raw)
+            .map_err(|err| FsError::Config(format!("failed to parse features YAML: {err}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_path(path: &Path) -> FsResult<Self> {
+        let raw = fs::read_to_string(path)
+            .map_err(|err| FsError::Config(format!("failed to read {}: {err}", path.display())))?;
+        Self::from_yaml_str(&raw)
+    }
+
+    pub fn validate(&self) -> FsResult<()> {
+        if self.project.trim().is_empty() {
+            return Err(FsError::Validation("project name must not be empty".into()));
+        }
+        if self.entities.is_empty() {
+            return Err(FsError::Validation(
+                "at least one entity must be defined".into(),
+            ));
+        }
+        if self.feature_views.is_empty() {
+            return Err(FsError::Validation(
+                "at least one feature_view must be defined".into(),
+            ));
+        }
+
+        let mut entity_names = HashSet::new();
+        for entity in &self.entities {
+            if entity.name.trim().is_empty() {
+                return Err(FsError::Validation("entity name must not be empty".into()));
+            }
+            if !entity_names.insert(entity.name.as_str()) {
+                return Err(FsError::Validation(format!(
+                    "duplicate entity name '{}'",
+                    entity.name
+                )));
+            }
+        }
+
+        let mut view_names = HashSet::new();
+        for view in &self.feature_views {
+            if view.name.trim().is_empty() {
+                return Err(FsError::Validation(
+                    "feature_view name must not be empty".into(),
+                ));
+            }
+            if !view_names.insert(view.name.as_str()) {
+                return Err(FsError::Validation(format!(
+                    "duplicate feature_view name '{}'",
+                    view.name
+                )));
+            }
+            if !entity_names.contains(view.entity.as_str()) {
+                return Err(FsError::Validation(format!(
+                    "feature_view '{}' references unknown entity '{}'",
+                    view.name, view.entity
+                )));
+            }
+            if view.features.is_empty() {
+                return Err(FsError::Validation(format!(
+                    "feature_view '{}' must define at least one feature",
+                    view.name
+                )));
+            }
+
+            let tile_ms = parse_duration_ms(&view.tile_size).map_err(|err| {
+                FsError::Validation(format!(
+                    "feature_view '{}' invalid tile_size '{}': {err}",
+                    view.name, view.tile_size
+                ))
+            })?;
+
+            let mut feature_names = HashSet::new();
+            for feature in &view.features {
+                if feature.name.trim().is_empty() {
+                    return Err(FsError::Validation(format!(
+                        "feature_view '{}' has a feature with empty name",
+                        view.name
+                    )));
+                }
+                if !feature_names.insert(feature.name.as_str()) {
+                    return Err(FsError::Validation(format!(
+                        "duplicate feature '{}' in feature_view '{}'",
+                        feature.name, view.name
+                    )));
+                }
+                if feature.field.trim().is_empty() {
+                    return Err(FsError::Validation(format!(
+                        "feature '{}' in '{}' must specify a non-empty field",
+                        feature.name, view.name
+                    )));
+                }
+                let window_ms = parse_duration_ms(&feature.window).map_err(|err| {
+                    FsError::Validation(format!(
+                        "feature '{}' invalid window '{}': {err}",
+                        feature.name, feature.window
+                    ))
+                })?;
+                if window_ms < tile_ms {
+                    return Err(FsError::Validation(format!(
+                        "feature '{}' window ({}) must be >= tile_size ({})",
+                        feature.name, feature.window, view.tile_size
+                    )));
+                }
+                if window_ms % tile_ms != 0 {
+                    return Err(FsError::Validation(format!(
+                        "feature '{}' window ({}) must be a multiple of tile_size ({})",
+                        feature.name, feature.window, view.tile_size
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn feature_view(&self, name: &str) -> Option<&FeatureViewConfig> {
+        self.feature_views.iter().find(|v| v.name == name)
+    }
+}
+
+impl FeatureViewConfig {
+    pub fn tile_size_ms(&self) -> FsResult<i64> {
+        parse_duration_ms(&self.tile_size)
+    }
+
+    pub fn max_window_ms(&self) -> FsResult<i64> {
+        let mut max_ms = 0i64;
+        for f in &self.features {
+            max_ms = max_ms.max(parse_duration_ms(&f.window)?);
+        }
+        Ok(max_ms)
+    }
+
+    pub fn resolve_features(&self, requested: Option<&[String]>) -> FsResult<Vec<String>> {
+        match requested {
+            None => Ok(self.features.iter().map(|f| f.name.clone()).collect()),
+            Some(list) if list.is_empty() => {
+                Ok(self.features.iter().map(|f| f.name.clone()).collect())
+            }
+            Some(list) => {
+                let valid: HashSet<&str> = self.features.iter().map(|f| f.name.as_str()).collect();
+                for name in list {
+                    if !valid.contains(name.as_str()) {
+                        return Err(FsError::Validation(format!(
+                            "unknown feature '{}' in feature_view '{}'",
+                            name, self.name
+                        )));
+                    }
+                }
+                Ok(list.to_vec())
+            }
+        }
+    }
+}
+
+pub fn parse_duration_ms(input: &str) -> FsResult<i64> {
+    let trimmed = input.trim();
+    if trimmed.len() < 2 {
+        return Err(FsError::Validation(format!(
+            "duration '{input}' must end with s, m, h, or d"
+        )));
+    }
+    let (num_str, unit) = trimmed.split_at(trimmed.len() - 1);
+    let value: i64 = num_str.parse().map_err(|_| {
+        FsError::Validation(format!("duration '{input}' has invalid integer amount"))
+    })?;
+    if value <= 0 {
+        return Err(FsError::Validation(format!(
+            "duration '{input}' must be positive"
+        )));
+    }
+    let multiplier = match unit {
+        "s" => 1_000i64,
+        "m" => 60_000i64,
+        "h" => 3_600_000i64,
+        "d" => 86_400_000i64,
+        _ => {
+            return Err(FsError::Validation(format!(
+                "duration '{input}' has unsupported unit '{unit}' (expected s, m, h, or d)"
+            )));
+        }
+    };
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| FsError::Validation(format!("duration '{input}' overflows i64")))
+}

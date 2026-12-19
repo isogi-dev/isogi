@@ -1,0 +1,19 @@
+[package]
+name = "isogi-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8"
+isogi-core = { path = "../core" }
+isogi-engine = { path = "../engine" }
+isogi-store-offline = { path = "../store-offline" }
+isogi-store-online = { path = "../store-online" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tower = { version = "0.5", features = ["util"] }

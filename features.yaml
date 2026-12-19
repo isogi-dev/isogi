@@ -1,0 +1,21 @@
+project: ecommerce_fraud
+
+entities:
+  - name: user_id
+    value_type: string
+    description: Unique identifier for a transacting user
+
+feature_views:
+  - name: user_transactions_1h
+    entity: user_id
+    source: transactions
+    tile_size: 1m
+    features:
+      - name: txn_count_1h
+        aggregation: count
+        field: amount
+        window: 1h
+      - name: txn_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h

@@ -1,0 +1,12 @@
+[package]
+name = "isogi-store-offline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow = { version = "60", default-features = false }
+duckdb = { version = "=1.20001.0", features = ["appender-arrow"] }
+isogi-core = { path = "../core" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }

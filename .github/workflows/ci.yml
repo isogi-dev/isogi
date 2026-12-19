@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fs
+          POSTGRES_PASSWORD: fs
+          POSTGRES_DB: feature_store
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fs -d feature_store"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install libduckdb
+        env:
+          DUCKDB_VERSION: v2.0.1
+        run: |
+          curl -sSfL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/libduckdb-linux-amd64.zip" -o /tmp/libduckdb.zip
+          unzip -q /tmp/libduckdb.zip -d /tmp/libduckdb
+          echo "DUCKDB_LIB_DIR=/tmp/libduckdb" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/tmp/libduckdb" >> "$GITHUB_ENV"
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        env:
+          TEST_DATABASE_URL: postgres://fs:fs@localhost:5432/feature_store
+        run: cargo test --workspace
