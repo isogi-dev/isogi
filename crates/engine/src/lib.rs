@@ -137,13 +137,13 @@ impl FeatureViewState {
         }
 
         for feat in &self.features {
-            if let Some(&val) = event.values.get(&feat.field) {
-                if !val.is_finite() {
-                    return Err(FsError::Validation(format!(
-                        "event value for field '{}' must be finite",
-                        feat.field
-                    )));
-                }
+            if let Some(&val) = event.values.get(&feat.field)
+                && !val.is_finite()
+            {
+                return Err(FsError::Validation(format!(
+                    "event value for field '{}' must be finite",
+                    feat.field
+                )));
             }
         }
 
@@ -283,10 +283,10 @@ impl StreamingEngine {
         }
 
         for ((view_name, entity_key), update) in latest_by_entity {
-            if let Some(view) = self.views.get(&view_name) {
-                if let Some(cp) = view.checkpoint(&entity_key) {
-                    result.checkpoints.push(cp);
-                }
+            if let Some(view) = self.views.get(&view_name)
+                && let Some(cp) = view.checkpoint(&entity_key)
+            {
+                result.checkpoints.push(cp);
             }
             result.online_updates.push(update);
         }

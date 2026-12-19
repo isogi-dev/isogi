@@ -17,15 +17,15 @@ pub struct OfflineStore {
 
 impl OfflineStore {
     pub fn open(path: &Path) -> FsResult<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    FsError::Internal(format!(
-                        "failed to create DuckDB parent dir {}: {err}",
-                        parent.display()
-                    ))
-                })?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                FsError::Internal(format!(
+                    "failed to create DuckDB parent dir {}: {err}",
+                    parent.display()
+                ))
+            })?;
         }
         let conn = Connection::open(path).map_err(|err| {
             FsError::Internal(format!(
@@ -284,15 +284,15 @@ impl OfflineStore {
         output_path: &Path,
         feature_view: Option<&str>,
     ) -> FsResult<usize> {
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    FsError::Internal(format!(
-                        "failed to create parquet parent dir {}: {err}",
-                        parent.display()
-                    ))
-                })?;
-            }
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                FsError::Internal(format!(
+                    "failed to create parquet parent dir {}: {err}",
+                    parent.display()
+                ))
+            })?;
         }
 
         let conn = self

@@ -202,9 +202,7 @@ impl FeatureViewConfig {
     pub fn resolve_features(&self, requested: Option<&[String]>) -> FsResult<Vec<String>> {
         match requested {
             None => Ok(self.features.iter().map(|f| f.name.clone()).collect()),
-            Some(list) if list.is_empty() => {
-                Ok(self.features.iter().map(|f| f.name.clone()).collect())
-            }
+            Some([]) => Ok(self.features.iter().map(|f| f.name.clone()).collect()),
             Some(list) => {
                 let valid: HashSet<&str> = self.features.iter().map(|f| f.name.as_str()).collect();
                 for name in list {
