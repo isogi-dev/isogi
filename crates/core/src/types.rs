@@ -23,7 +23,13 @@ pub struct IngestResponse {
     pub accepted: usize,
     pub dropped_late: usize,
     pub updated_entities: usize,
-    pub offline_rows_appended: usize,
+    pub offline_rows_queued: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub update: FeatureUpdate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

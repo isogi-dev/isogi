@@ -36,6 +36,8 @@ Thanks for your interest in contributing to **Isogi**, an open-source Rust strea
 
 ## Checks Before Submitting a PR
 
+See [docs/GOTCHAS.md](docs/GOTCHAS.md) for common setup, CI, and correctness invariants.
+
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings

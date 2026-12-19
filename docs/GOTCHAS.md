@@ -1,0 +1,33 @@
+# Gotchas & Things to Remember
+
+Hard-won lessons and subtle invariants worth keeping in mind while developing **Isogi**.
+
+## Local Dev & Testing
+
+- **Cargo not on `PATH`:** If `rustup` was installed with `--no-modify-path`, add `. "$HOME/.cargo/env"` to your shell profile (`~/.zshrc`).
+- **DuckDB library paths (macOS Homebrew):** Set both before building/testing:
+  ```bash
+  export DUCKDB_LIB_DIR=/opt/homebrew/opt/duckdb/lib
+  export DYLD_LIBRARY_PATH=/opt/homebrew/opt/duckdb/lib
+  ```
+- **Postgres without Docker (macOS):** Use Homebrew instead of `docker compose up -d`:
+  ```bash
+  brew services start postgresql@16
+  export TEST_DATABASE_URL="postgres://$(whoami)@localhost:5432/postgres"
+  ```
+- **No log files from E2E tests:** `cargo test` captures output in memory and hides it on pass. Use `-- --nocapture` to see stdout/stderr when debugging.
+- **Edition 2024 Clippy lints:** CI runs `cargo clippy --workspace --all-targets -- -D warnings`. Watch out for `clippy::redundant_guards` (`Some([])` instead of `Some(x) if x.is_empty()`) and `clippy::collapsible_if` (use `if let ... && ...` chains).
+
+## CI & Packaging
+
+- **DuckDB v2.0.1 Linux asset name:** DuckDB renamed its Linux release archive from `libduckdb-linux-amd64.zip` to `duckdb-shared-libs-linux-amd64.tar.gz`. [ci.yml](../.github/workflows/ci.yml) dynamically locates `libduckdb.so` inside the extracted directory.
+- **Crates.io:** Do not publish empty placeholder crates; wait until cutting a real release.
+
+## Architecture & Correctness Invariants
+
+- **Clean Postgres *before* `AppState::init` in tests:** `AppState::init` immediately loads `engine_tile_state` checkpoints from Postgres into the in-memory `StreamingEngine`. Cleaning tables *after* `init` leaves stale tile counts in memory and causes repeated test runs to accumulate (`4 → 9 → 13`).
+- **In-memory engine vs Postgres atomicity:** `POST /v1/ingest` mutates `StreamingEngine` before committing to Postgres. `AppState::ingest_lock` serializes mutate → Postgres `COMMIT` → rollback, and `EngineRollback` restores touched entities on commit failure so client retries never double-count.
+- **Outbox replay & `outbox_id` ordering:** Never replace DuckDB `outbox_id` deduplication with a naive `MAX(outbox_id)` high-water mark if ingest becomes concurrent — Postgres transactions can obtain `BIGSERIAL` IDs and commit in reverse order, which would skip rows. Keep the `_isogi_outbox_staging` + `WHERE NOT EXISTS` dedup insert (and `drain_lock` for a single DuckDB writer).
+- **Schema evolution for existing DuckDB files:** `OfflineStore::init_schema` runs `ALTER TABLE offline_feature_history ADD COLUMN IF NOT EXISTS outbox_id BIGINT;` so pre-outbox `.duckdb` files keep working.
+- **Eventual offline consistency:** After `POST /v1/ingest`, rows live durably in Postgres `offline_outbox` and drain asynchronously into DuckDB (`Notify` + `250ms` poll + startup drain + graceful shutdown flush). Tests querying `/v1/features/offline` immediately after ingest must call `state.drain_outbox_once().await` first. Monitor backlog via `offline_outbox_pending` on `GET /health`.
+- **Window boundaries:** With `tile_size = 1m` and `window = 1h`, the engine keeps exactly 60 tiles `[max_tile - 59m ..= max_tile]`. Late events older than that horizon are dropped (`dropped_late`).

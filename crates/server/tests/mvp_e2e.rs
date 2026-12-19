@@ -77,7 +77,19 @@ async fn mvp_e2e_ingest_online_offline_and_recovery() {
     assert_eq!(ingest_resp.accepted, 5);
     assert_eq!(ingest_resp.dropped_late, 0);
     assert_eq!(ingest_resp.updated_entities, 2);
-    assert_eq!(ingest_resp.offline_rows_appended, 5);
+    assert_eq!(ingest_resp.offline_rows_queued, 5);
+
+    // 2b. Verify rows are durably queued in Postgres outbox before draining to DuckDB.
+    let (status, health_pending) = send_json(app.clone(), "GET", "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health_pending["offline_outbox_pending"], 5);
+
+    let drained = state.drain_outbox_once().await.expect("drain outbox");
+    assert_eq!(drained, 5);
+    let (status, health_clear) = send_json(app.clone(), "GET", "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health_clear["offline_outbox_pending"], 0);
+    assert_eq!(state.offline.row_count("user_transactions_1h").unwrap(), 5);
 
     // 3. Query online features from Postgres (including an unknown user).
     let online_req = json!({
@@ -203,6 +215,10 @@ async fn sqlx_cleanup(db_url: &str) {
         .await
         .unwrap();
     sqlx::query("DELETE FROM engine_tile_state WHERE feature_view = 'user_transactions_1h'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM offline_outbox WHERE feature_view = 'user_transactions_1h'")
         .execute(pool)
         .await
         .unwrap();

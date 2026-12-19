@@ -7,7 +7,7 @@ use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use duckdb::{Connection, params};
-use isogi_core::{FeatureUpdate, FsError, FsResult, OfflineFeatureRow, OfflineQueryRow};
+use isogi_core::{FeatureUpdate, FsError, FsResult, OfflineFeatureRow, OfflineQueryRow, OutboxRow};
 use serde_json::Value;
 
 #[derive(Clone)]
@@ -58,6 +58,83 @@ impl OfflineStore {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS offline_feature_history (
+                outbox_id     BIGINT,
+                feature_view  VARCHAR NOT NULL,
+                entity_name   VARCHAR NOT NULL,
+                entity_key    VARCHAR NOT NULL,
+                event_ts_ms   BIGINT NOT NULL,
+                features_json VARCHAR NOT NULL
+            );
+            ALTER TABLE offline_feature_history ADD COLUMN IF NOT EXISTS outbox_id BIGINT;
+            "#,
+        )
+        .map_err(|err| FsError::Internal(format!("failed to init DuckDB schema: {err}")))?;
+        Ok(())
+    }
+
+    pub async fn append_outbox_rows(&self, rows: Vec<OutboxRow>) -> FsResult<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.append_outbox_rows_sync(&rows))
+            .await
+            .map_err(|err| FsError::Internal(format!("duckdb outbox append task failed: {err}")))?
+    }
+
+    /// Idempotently appends outbox rows into DuckDB, skipping any `outbox_id`
+    /// already present so replays after a crash never duplicate history rows.
+    pub fn append_outbox_rows_sync(&self, rows: &[OutboxRow]) -> FsResult<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let outbox_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let feature_views: Vec<&str> = rows
+            .iter()
+            .map(|r| r.update.feature_view.as_str())
+            .collect();
+        let entity_names: Vec<&str> = rows.iter().map(|r| r.update.entity_name.as_str()).collect();
+        let entity_keys: Vec<&str> = rows.iter().map(|r| r.update.entity_key.as_str()).collect();
+        let event_ts: Vec<i64> = rows.iter().map(|r| r.update.event_ts_ms).collect();
+        let mut features_json = Vec::with_capacity(rows.len());
+        for r in rows {
+            features_json.push(serde_json::to_string(&r.update.features).map_err(|err| {
+                FsError::Internal(format!("failed to serialize offline features JSON: {err}"))
+            })?);
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("outbox_id", DataType::Int64, false),
+            Field::new("feature_view", DataType::Utf8, false),
+            Field::new("entity_name", DataType::Utf8, false),
+            Field::new("entity_key", DataType::Utf8, false),
+            Field::new("event_ts_ms", DataType::Int64, false),
+            Field::new("features_json", DataType::Utf8, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(outbox_ids)),
+                Arc::new(StringArray::from(feature_views)),
+                Arc::new(StringArray::from(entity_names)),
+                Arc::new(StringArray::from(entity_keys)),
+                Arc::new(Int64Array::from(event_ts)),
+                Arc::new(StringArray::from(features_json)),
+            ],
+        )
+        .map_err(|err| FsError::Internal(format!("failed to build Arrow RecordBatch: {err}")))?;
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| FsError::Internal("duckdb mutex poisoned".into()))?;
+
+        conn.execute_batch(
+            r#"
+            CREATE OR REPLACE TEMP TABLE _isogi_outbox_staging (
+                outbox_id     BIGINT NOT NULL,
                 feature_view  VARCHAR NOT NULL,
                 entity_name   VARCHAR NOT NULL,
                 entity_key    VARCHAR NOT NULL,
@@ -66,8 +143,44 @@ impl OfflineStore {
             );
             "#,
         )
-        .map_err(|err| FsError::Internal(format!("failed to init DuckDB schema: {err}")))?;
-        Ok(())
+        .map_err(|err| {
+            FsError::Internal(format!("failed to create outbox staging table: {err}"))
+        })?;
+
+        {
+            let mut appender = conn.appender("_isogi_outbox_staging").map_err(|err| {
+                FsError::Internal(format!("failed to open outbox staging appender: {err}"))
+            })?;
+            appender.append_record_batch(batch).map_err(|err| {
+                FsError::Internal(format!("failed to append outbox Arrow batch: {err}"))
+            })?;
+            appender.flush().map_err(|err| {
+                FsError::Internal(format!("failed to flush outbox staging appender: {err}"))
+            })?;
+        }
+
+        let inserted = conn
+            .execute(
+                r#"
+                INSERT INTO offline_feature_history (
+                    outbox_id, feature_view, entity_name, entity_key, event_ts_ms, features_json
+                )
+                SELECT s.outbox_id, s.feature_view, s.entity_name, s.entity_key, s.event_ts_ms, s.features_json
+                FROM (
+                    SELECT * FROM _isogi_outbox_staging
+                    QUALIFY row_number() OVER (PARTITION BY outbox_id ORDER BY outbox_id) = 1
+                ) s
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM offline_feature_history h
+                    WHERE h.outbox_id = s.outbox_id
+                )
+                ORDER BY s.outbox_id
+                "#,
+                [],
+            )
+            .map_err(|err| FsError::Internal(format!("failed to dedup-insert outbox rows: {err}")))?;
+
+        Ok(inserted)
     }
 
     pub async fn append_updates(&self, updates: Vec<FeatureUpdate>) -> FsResult<usize> {
@@ -85,6 +198,7 @@ impl OfflineStore {
             return Ok(0);
         }
 
+        let outbox_ids: Vec<Option<i64>> = vec![None; updates.len()];
         let feature_views: Vec<&str> = updates.iter().map(|u| u.feature_view.as_str()).collect();
         let entity_names: Vec<&str> = updates.iter().map(|u| u.entity_name.as_str()).collect();
         let entity_keys: Vec<&str> = updates.iter().map(|u| u.entity_key.as_str()).collect();
@@ -97,6 +211,7 @@ impl OfflineStore {
         }
 
         let schema = Arc::new(Schema::new(vec![
+            Field::new("outbox_id", DataType::Int64, true),
             Field::new("feature_view", DataType::Utf8, false),
             Field::new("entity_name", DataType::Utf8, false),
             Field::new("entity_key", DataType::Utf8, false),
@@ -107,6 +222,7 @@ impl OfflineStore {
         let batch = RecordBatch::try_new(
             schema,
             vec![
+                Arc::new(Int64Array::from(outbox_ids)),
                 Arc::new(StringArray::from(feature_views)),
                 Arc::new(StringArray::from(entity_names)),
                 Arc::new(StringArray::from(entity_keys)),
@@ -404,5 +520,39 @@ mod tests {
         assert_eq!(res[1].features["txn_sum_1h"], Some(35.0));
         assert_eq!(res[2].feature_ts_ms, None);
         assert_eq!(res[2].features["txn_sum_1h"], None);
+    }
+
+    #[test]
+    fn outbox_append_is_idempotent_on_replay() {
+        let store = OfflineStore::open_in_memory().unwrap();
+        let first = vec![
+            OutboxRow {
+                id: 10,
+                update: update("u1", 1000, 1.0, 10.0),
+            },
+            OutboxRow {
+                id: 11,
+                update: update("u1", 2000, 2.0, 30.0),
+            },
+        ];
+        assert_eq!(store.append_outbox_rows_sync(&first).unwrap(), 2);
+
+        // Replay overlaps on ids 10 & 11 plus one new id 12.
+        let replay = vec![
+            OutboxRow {
+                id: 10,
+                update: update("u1", 1000, 1.0, 10.0),
+            },
+            OutboxRow {
+                id: 11,
+                update: update("u1", 2000, 2.0, 30.0),
+            },
+            OutboxRow {
+                id: 12,
+                update: update("u1", 3000, 3.0, 60.0),
+            },
+        ];
+        assert_eq!(store.append_outbox_rows_sync(&replay).unwrap(), 1);
+        assert_eq!(store.row_count("user_transactions_1h").unwrap(), 3);
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use isogi_core::{FeatureUpdate, FsError, FsResult, OnlineFeatureRow};
+use isogi_core::{FeatureUpdate, FsError, FsResult, OnlineFeatureRow, OutboxRow};
 use isogi_engine::{EntityCheckpoint, TileBucket};
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -80,6 +80,23 @@ impl OnlineStore {
         .await
         .map_err(|err| FsError::Internal(format!("failed to create engine_tile_state: {err}")))?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS offline_outbox (
+                id           BIGSERIAL PRIMARY KEY,
+                feature_view TEXT NOT NULL,
+                entity_name  TEXT NOT NULL,
+                entity_key   TEXT NOT NULL,
+                event_ts_ms  BIGINT NOT NULL,
+                features     JSONB NOT NULL,
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|err| FsError::Internal(format!("failed to create offline_outbox: {err}")))?;
+
         Ok(())
     }
 
@@ -101,13 +118,14 @@ impl OnlineStore {
         Ok(())
     }
 
-    pub async fn upsert_with_checkpoints(
+    pub async fn commit_ingest_batch(
         &self,
         updates: &[FeatureUpdate],
         checkpoints: &[EntityCheckpoint],
-    ) -> FsResult<()> {
-        if updates.is_empty() && checkpoints.is_empty() {
-            return Ok(());
+        offline_updates: &[FeatureUpdate],
+    ) -> FsResult<usize> {
+        if updates.is_empty() && checkpoints.is_empty() && offline_updates.is_empty() {
+            return Ok(0);
         }
 
         let mut tx = self
@@ -209,11 +227,114 @@ impl OnlineStore {
             })?;
         }
 
+        if !offline_updates.is_empty() {
+            let mut feature_views = Vec::with_capacity(offline_updates.len());
+            let mut entity_names = Vec::with_capacity(offline_updates.len());
+            let mut entity_keys = Vec::with_capacity(offline_updates.len());
+            let mut event_ts_list = Vec::with_capacity(offline_updates.len());
+            let mut features_list = Vec::with_capacity(offline_updates.len());
+
+            for u in offline_updates {
+                feature_views.push(u.feature_view.as_str());
+                entity_names.push(u.entity_name.as_str());
+                entity_keys.push(u.entity_key.as_str());
+                event_ts_list.push(u.event_ts_ms);
+                features_list.push(serde_json::to_value(&u.features).map_err(|err| {
+                    FsError::Internal(format!("failed to serialize outbox features JSON: {err}"))
+                })?);
+            }
+
+            sqlx::query(
+                r#"
+                INSERT INTO offline_outbox (
+                    feature_view, entity_name, entity_key, event_ts_ms, features
+                )
+                SELECT fv, en, ek, ts, feat
+                FROM UNNEST(
+                    $1::text[],
+                    $2::text[],
+                    $3::text[],
+                    $4::bigint[],
+                    $5::jsonb[]
+                ) WITH ORDINALITY AS t(fv, en, ek, ts, feat, ord)
+                ORDER BY ord
+                "#,
+            )
+            .bind(&feature_views)
+            .bind(&entity_names)
+            .bind(&entity_keys)
+            .bind(&event_ts_list)
+            .bind(&features_list)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| FsError::Internal(format!("postgres outbox insert failed: {err}")))?;
+        }
+
         tx.commit()
             .await
             .map_err(|err| FsError::Internal(format!("postgres commit failed: {err}")))?;
 
-        Ok(())
+        Ok(offline_updates.len())
+    }
+
+    pub async fn fetch_outbox_batch(&self, limit: i64) -> FsResult<Vec<OutboxRow>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, feature_view, entity_name, entity_key, event_ts_ms, features
+            FROM offline_outbox
+            ORDER BY id ASC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| FsError::Internal(format!("postgres fetch outbox failed: {err}")))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.get("id");
+            let feature_view: String = row.get("feature_view");
+            let entity_name: String = row.get("entity_name");
+            let entity_key: String = row.get("entity_key");
+            let event_ts_ms: i64 = row.get("event_ts_ms");
+            let features_val: Value = row.get("features");
+            let features: BTreeMap<String, Option<f64>> = serde_json::from_value(features_val)
+                .map_err(|err| {
+                    FsError::Internal(format!("corrupt outbox payload for id={id}: {err}"))
+                })?;
+            out.push(OutboxRow {
+                id,
+                update: FeatureUpdate {
+                    feature_view,
+                    entity_name,
+                    entity_key,
+                    event_ts_ms,
+                    features,
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_outbox_ids(&self, ids: &[i64]) -> FsResult<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query("DELETE FROM offline_outbox WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| FsError::Internal(format!("postgres delete outbox failed: {err}")))?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn pending_outbox_count(&self) -> FsResult<i64> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM offline_outbox")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|err| FsError::Internal(format!("postgres count outbox failed: {err}")))?;
+        Ok(count)
     }
 
     pub async fn load_checkpoints(&self, feature_view: &str) -> FsResult<Vec<EntityCheckpoint>> {

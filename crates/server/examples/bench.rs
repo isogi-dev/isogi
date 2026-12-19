@@ -107,6 +107,11 @@ async fn cleanup_bench_view(db_url: &str) {
         .execute(pool)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM offline_outbox WHERE feature_view = $1")
+        .bind(BENCH_VIEW)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 fn bench_engine_only(
@@ -175,6 +180,7 @@ async fn main() {
 
     // 2. End-to-end ingest across batch sizes (fresh DB rows + DuckDB file per run).
     let mut final_app: Option<Router> = None;
+    let mut final_state: Option<AppState> = None;
     for (total_events, batch_size) in [
         (200usize, 1usize),
         (2_000, 10),
@@ -186,7 +192,7 @@ async fn main() {
         let state = AppState::init(cfg.clone(), &db_url, Some(&duckdb_path))
             .await
             .expect("init AppState");
-        let app = build_router(state);
+        let app = build_router(state.clone());
 
         // Pre-build serialized JSON batch payloads so payload generation isn't counted.
         let mut payloads = Vec::new();
@@ -228,9 +234,22 @@ async fn main() {
             elapsed,
         );
         final_app = Some(app);
+        final_state = Some(state);
     }
 
     let app = final_app.unwrap();
+    let final_state = final_state.unwrap();
+
+    // Drain outbox into DuckDB so offline ASOF benchmarks query the full 10,000-row history.
+    let drained_t0 = Instant::now();
+    let drained = final_state.drain_outbox_once().await.expect("drain outbox");
+    let drain_ms = drained_t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "{:<42} | {:>10.0}/s | {:>31}",
+        format!("outbox drain -> DuckDB ({drained} rows)"),
+        drained as f64 / (drain_ms / 1000.0).max(1e-6),
+        format!("total={drain_ms:.2}ms"),
+    );
 
     // 3. Online serving against the 10,000-event / 1,000-entity Postgres table.
     for keys_per_req in [1usize, 10, 100] {

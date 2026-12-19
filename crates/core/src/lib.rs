@@ -9,7 +9,7 @@ pub use error::{FsError, FsResult};
 pub use types::{
     FeatureUpdate, IngestEvent, IngestRequest, IngestResponse, OfflineFeatureRow,
     OfflineFeaturesRequest, OfflineFeaturesResponse, OfflineQueryRow, OnlineFeatureRow,
-    OnlineFeaturesRequest, OnlineFeaturesResponse,
+    OnlineFeaturesRequest, OnlineFeaturesResponse, OutboxRow,
 };
 
 #[cfg(test)]

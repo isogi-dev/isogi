@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -14,6 +15,10 @@ use isogi_engine::StreamingEngine;
 use isogi_store_offline::OfflineStore;
 use isogi_store_online::OnlineStore;
 use serde_json::json;
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+
+const OUTBOX_DRAIN_BATCH: i64 = 1_000;
+const OUTBOX_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,6 +26,12 @@ pub struct AppState {
     pub engine: Arc<Mutex<StreamingEngine>>,
     pub online: OnlineStore,
     pub offline: OfflineStore,
+    /// Serializes engine mutation + Postgres commit + rollback so a failed DB commit
+    /// can cleanly revert touched entities without racing another concurrent batch.
+    ingest_lock: Arc<AsyncMutex<()>>,
+    /// Serializes draining so only one worker flushes `offline_outbox` into DuckDB at a time.
+    drain_lock: Arc<AsyncMutex<()>>,
+    outbox_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -50,6 +61,72 @@ impl AppState {
             engine: Arc::new(Mutex::new(engine)),
             online,
             offline,
+            ingest_lock: Arc::new(AsyncMutex::new(())),
+            drain_lock: Arc::new(AsyncMutex::new(())),
+            outbox_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    /// Drains all currently pending `offline_outbox` rows from Postgres into DuckDB.
+    /// Safe to retry after a crash: DuckDB deduplicates by `outbox_id` before Postgres delete.
+    pub async fn drain_outbox_once(&self) -> FsResult<usize> {
+        let _guard = self.drain_lock.lock().await;
+        let mut total_drained = 0usize;
+
+        loop {
+            let batch = self.online.fetch_outbox_batch(OUTBOX_DRAIN_BATCH).await?;
+            if batch.is_empty() {
+                break;
+            }
+            let ids: Vec<i64> = batch.iter().map(|r| r.id).collect();
+            let count = batch.len();
+
+            self.offline.append_outbox_rows(batch).await?;
+            self.online.delete_outbox_ids(&ids).await?;
+            total_drained += count;
+
+            if (count as i64) < OUTBOX_DRAIN_BATCH {
+                break;
+            }
+        }
+
+        Ok(total_drained)
+    }
+
+    pub fn spawn_outbox_drainer(
+        &self,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            // Drain any rows left behind from a prior crash immediately on startup.
+            if let Err(err) = state.drain_outbox_once().await {
+                eprintln!("outbox startup drain error: {err}");
+            }
+
+            let mut tick = tokio::time::interval(OUTBOX_POLL_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    _ = state.outbox_notify.notified() => {}
+                    _ = tick.tick() => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+
+                if let Err(err) = state.drain_outbox_once().await {
+                    eprintln!("outbox drain error: {err}");
+                }
+            }
+
+            // Final best-effort flush before shutdown completes.
+            if let Err(err) = state.drain_outbox_once().await {
+                eprintln!("outbox shutdown flush error: {err}");
+            }
         })
     }
 }
@@ -84,6 +161,7 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     state.online.ping().await?;
+    let pending = state.online.pending_outbox_count().await?;
     let views: Vec<&str> = state
         .config
         .feature_views
@@ -94,6 +172,7 @@ async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, ApiE
         "status": "ok",
         "project": state.config.project,
         "feature_views": views,
+        "offline_outbox_pending": pending,
     })))
 }
 
@@ -106,37 +185,49 @@ async fn ingest(
             accepted: 0,
             dropped_late: 0,
             updated_entities: 0,
-            offline_rows_appended: 0,
+            offline_rows_queued: 0,
         }));
     }
 
-    let batch_result = {
-        let mut engine = state
-            .engine
-            .lock()
-            .map_err(|_| FsError::Internal("engine mutex poisoned".into()))?;
-        engine.apply_batch(&req.events)?
+    let (batch_result, offline_rows_queued) = {
+        let _ingest_guard = state.ingest_lock.lock().await;
+
+        let (batch_result, rollback) = {
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| FsError::Internal("engine mutex poisoned".into()))?;
+            engine.apply_batch_with_rollback(&req.events)?
+        };
+
+        // Single Postgres transaction commits online features, tile checkpoints, and outbox rows.
+        // If it fails, roll back the in-memory engine so retries never double-count.
+        match state
+            .online
+            .commit_ingest_batch(
+                &batch_result.online_updates,
+                &batch_result.checkpoints,
+                &batch_result.offline_updates,
+            )
+            .await
+        {
+            Ok(queued) => (batch_result, queued),
+            Err(err) => {
+                if let Ok(mut engine) = state.engine.lock() {
+                    engine.rollback(rollback);
+                }
+                return Err(err.into());
+            }
+        }
     };
 
-    let updated_entities = batch_result.online_updates.len();
-
-    // Persist online features and rolling-window checkpoints atomically in Postgres.
-    state
-        .online
-        .upsert_with_checkpoints(&batch_result.online_updates, &batch_result.checkpoints)
-        .await?;
-
-    // Append per-event historical snapshots into DuckDB via Arrow RecordBatch.
-    let offline_rows_appended = state
-        .offline
-        .append_updates(batch_result.offline_updates)
-        .await?;
+    state.outbox_notify.notify_one();
 
     Ok(Json(IngestResponse {
         accepted: batch_result.accepted,
         dropped_late: batch_result.dropped_late,
-        updated_entities,
-        offline_rows_appended,
+        updated_entities: batch_result.online_updates.len(),
+        offline_rows_queued,
     }))
 }
 
@@ -188,12 +279,19 @@ pub async fn serve(state: AppState, bind_addr: &str) -> FsResult<()> {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|err| FsError::Internal(format!("failed to bind {bind_addr}: {err}")))?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let drainer = state.spawn_outbox_drainer(shutdown_rx);
+
     let app = build_router(state);
     println!("isogi listening on http://{bind_addr}");
-    axum::serve(listener, app)
+    let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|err| FsError::Internal(format!("server error: {err}")))?;
+        .await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = drainer.await;
+
+    serve_result.map_err(|err| FsError::Internal(format!("server error: {err}")))?;
     Ok(())
 }
 

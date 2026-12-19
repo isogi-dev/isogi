@@ -130,7 +130,7 @@ The end-to-end integration test (`crates/server/tests/mvp_e2e.rs`) ingests 5 eve
 
 ## Known v0.1 Scope & Next Milestones
 
-- **Dual-write durability:** Postgres writes (`online_features` + `engine_tile_state`) are atomic in one transaction; DuckDB appends happen immediately after. A WAL/outbox retry mechanism is planned for strict cross-store durability.
+- **Dual-write durability:** `POST /v1/ingest` commits `online_features`, `engine_tile_state`, and `offline_outbox` atomically in one Postgres transaction (with in-memory engine rollback on commit failure). A background drainer flushes outbox batches into DuckDB idempotently by `outbox_id` and reports lag via `offline_outbox_pending` on `/health`.
 - **Benchmarks:** Reproducible ingest throughput and online lookup latency benchmarks comparing against Feast.
 - **Streaming sources:** Pluggable Kafka/Kinesis consumers alongside HTTP ingest.
 

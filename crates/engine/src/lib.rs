@@ -34,6 +34,12 @@ pub struct EngineBatchResult {
     pub checkpoints: Vec<EntityCheckpoint>,
 }
 
+/// Snapshot of entity states touched by a single `apply_batch_with_rollback` call,
+/// allowing exact in-memory reversion if the subsequent Postgres commit fails.
+pub struct EngineRollback {
+    entries: Vec<(String, String, Option<EntityState>)>,
+}
+
 #[derive(Debug, Clone)]
 struct CompiledFeature {
     name: String,
@@ -254,11 +260,20 @@ impl StreamingEngine {
     }
 
     pub fn apply_batch(&mut self, events: &[IngestEvent]) -> FsResult<EngineBatchResult> {
+        let (result, _rollback) = self.apply_batch_with_rollback(events)?;
+        Ok(result)
+    }
+
+    pub fn apply_batch_with_rollback(
+        &mut self,
+        events: &[IngestEvent],
+    ) -> FsResult<(EngineBatchResult, EngineRollback)> {
         let mut order: Vec<usize> = (0..events.len()).collect();
         order.sort_by_key(|&i| events[i].timestamp);
 
         let mut result = EngineBatchResult::default();
         let mut latest_by_entity: HashMap<(String, String), FeatureUpdate> = HashMap::new();
+        let mut saved_states: HashMap<(String, String), Option<EntityState>> = HashMap::new();
 
         for idx in order {
             let event = &events[idx];
@@ -270,14 +285,31 @@ impl StreamingEngine {
                 .get_mut(&view_name)
                 .ok_or_else(|| FsError::NotFound(format!("unknown feature_view '{view_name}'")))?;
 
-            match view.apply_event(event)? {
-                Some(update) => {
+            // Capture original entity state once per (view, entity_key) before mutating.
+            let key = (view_name.clone(), event.entity_key.clone());
+            saved_states
+                .entry(key)
+                .or_insert_with(|| view.entities.get(&event.entity_key).cloned());
+
+            match view.apply_event(event) {
+                Ok(Some(update)) => {
                     result.accepted += 1;
                     result.offline_updates.push(update.clone());
                     latest_by_entity.insert((view_name, event.entity_key.clone()), update);
                 }
-                None => {
+                Ok(None) => {
                     result.dropped_late += 1;
+                }
+                Err(err) => {
+                    // Revert any earlier events in this batch before returning the error.
+                    let rollback = EngineRollback {
+                        entries: saved_states
+                            .into_iter()
+                            .map(|((v, k), s)| (v, k, s))
+                            .collect(),
+                    };
+                    self.rollback(rollback);
+                    return Err(err);
                 }
             }
         }
@@ -291,7 +323,28 @@ impl StreamingEngine {
             result.online_updates.push(update);
         }
 
-        Ok(result)
+        let rollback = EngineRollback {
+            entries: saved_states
+                .into_iter()
+                .map(|((v, k), s)| (v, k, s))
+                .collect(),
+        };
+        Ok((result, rollback))
+    }
+
+    pub fn rollback(&mut self, rollback: EngineRollback) {
+        for (view_name, entity_key, prev_state) in rollback.entries {
+            if let Some(view) = self.views.get_mut(&view_name) {
+                match prev_state {
+                    Some(state) => {
+                        view.entities.insert(entity_key, state);
+                    }
+                    None => {
+                        view.entities.remove(&entity_key);
+                    }
+                }
+            }
+        }
     }
 
     pub fn restore_checkpoints(&mut self, checkpoints: Vec<EntityCheckpoint>) -> FsResult<()> {
@@ -405,5 +458,26 @@ feature_views:
         let res2 = engine2.apply_batch(&[event("u1", 30, 10.0)]).unwrap();
         assert_eq!(res2.online_updates[0].features["txn_count_1h"], Some(3.0));
         assert_eq!(res2.online_updates[0].features["txn_sum_1h"], Some(50.0));
+    }
+
+    #[test]
+    fn rollback_reverts_existing_and_new_entities() {
+        let mut engine = StreamingEngine::new(&sample_config()).unwrap();
+        engine.apply_batch(&[event("u1", 10, 20.0)]).unwrap();
+
+        let (_res, rb) = engine
+            .apply_batch_with_rollback(&[event("u1", 15, 30.0), event("u2", 15, 99.0)])
+            .unwrap();
+        engine.rollback(rb);
+
+        // Retry after simulated Postgres commit failure must not double-count u1 or retain u2.
+        let retry = engine.apply_batch(&[event("u1", 15, 30.0)]).unwrap();
+        assert_eq!(retry.online_updates[0].features["txn_count_1h"], Some(2.0));
+        assert_eq!(retry.online_updates[0].features["txn_sum_1h"], Some(50.0));
+        assert!(
+            !engine.views["user_transactions_1h"]
+                .entities
+                .contains_key("u2")
+        );
     }
 }
