@@ -84,6 +84,7 @@ jobs:
           PG_DB: feature_store
           PG_USER: fs
           PG_PASSWORD: fs
+          BENCH_EXPLAIN: "1"
           BENCH_ENTITIES: ${{ inputs.entities || '100000' }}
         run: |
           benchmarks/.venv/bin/python benchmarks/compare_vs_feast.py

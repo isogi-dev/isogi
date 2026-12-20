@@ -4,7 +4,10 @@ use isogi_core::{FeatureUpdate, FsError, FsResult, OnlineFeatureRow, OutboxRow};
 use isogi_engine::{EntityCheckpoint, TileBucket};
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::types::Json as SqlxJson;
 use sqlx::{PgPool, Row};
+
+const DEFAULT_PG_POOL_SIZE: u32 = 32;
 
 #[derive(Clone)]
 pub struct OnlineStore {
@@ -13,8 +16,13 @@ pub struct OnlineStore {
 
 impl OnlineStore {
     pub async fn connect(database_url: &str) -> FsResult<Self> {
+        let max_conns = std::env::var("PG_POOL_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_PG_POOL_SIZE);
         let pool = PgPoolOptions::new()
-            .max_connections(16)
+            .max_connections(max_conns)
             .connect(database_url)
             .await
             .map_err(|err| FsError::Internal(format!("postgres connect failed: {err}")))?;
@@ -380,6 +388,41 @@ impl OnlineStore {
             return Ok(Vec::new());
         }
 
+        // Fast path for single-key lookups: avoids array binding and intermediate HashMap.
+        if entity_keys.len() == 1 {
+            let key = &entity_keys[0];
+            let row = sqlx::query(
+                r#"
+                SELECT event_ts_ms, features
+                FROM online_features
+                WHERE feature_view = $1
+                  AND entity_key = $2
+                "#,
+            )
+            .bind(feature_view)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| FsError::Internal(format!("postgres online lookup failed: {err}")))?;
+
+            let (event_ts_ms, features) = match row {
+                Some(r) => {
+                    let ts: i64 = r.get("event_ts_ms");
+                    let SqlxJson(mut stored): SqlxJson<BTreeMap<String, Option<f64>>> =
+                        r.get("features");
+                    let out = project_features(&mut stored, requested_features);
+                    (Some(ts), out)
+                }
+                None => (None, empty_features(requested_features)),
+            };
+
+            return Ok(vec![OnlineFeatureRow {
+                entity_key: key.clone(),
+                event_ts_ms,
+                features,
+            }]);
+        }
+
         let rows = sqlx::query(
             r#"
             SELECT entity_key, event_ts_ms, features
@@ -394,29 +437,28 @@ impl OnlineStore {
         .await
         .map_err(|err| FsError::Internal(format!("postgres online lookup failed: {err}")))?;
 
-        let mut by_key: HashMap<String, (i64, Value)> = HashMap::with_capacity(rows.len());
+        let mut by_key: HashMap<String, (i64, BTreeMap<String, Option<f64>>)> =
+            HashMap::with_capacity(rows.len());
         for row in rows {
             let key: String = row.get("entity_key");
             let ts: i64 = row.get("event_ts_ms");
-            let features: Value = row.get("features");
-            by_key.insert(key, (ts, features));
+            let SqlxJson(stored): SqlxJson<BTreeMap<String, Option<f64>>> = row.get("features");
+            by_key.insert(key, (ts, stored));
         }
 
+        let no_dup_keys = by_key.len() == entity_keys.len();
         let mut results = Vec::with_capacity(entity_keys.len());
         for key in entity_keys {
-            let mut features = BTreeMap::new();
-            let event_ts_ms = if let Some((ts, val)) = by_key.get(key) {
-                let obj = val.as_object();
-                for name in requested_features {
-                    let v = obj.and_then(|m| m.get(name)).and_then(|x| x.as_f64());
-                    features.insert(name.clone(), v);
+            let (event_ts_ms, features) = if no_dup_keys {
+                if let Some((ts, mut stored)) = by_key.remove(key) {
+                    (Some(ts), project_features(&mut stored, requested_features))
+                } else {
+                    (None, empty_features(requested_features))
                 }
-                Some(*ts)
+            } else if let Some((ts, stored)) = by_key.get(key) {
+                (Some(*ts), project_features_ref(stored, requested_features))
             } else {
-                for name in requested_features {
-                    features.insert(name.clone(), None);
-                }
-                None
+                (None, empty_features(requested_features))
             };
 
             results.push(OnlineFeatureRow {
@@ -428,4 +470,34 @@ impl OnlineStore {
 
         Ok(results)
     }
+}
+
+fn empty_features(requested: &[String]) -> BTreeMap<String, Option<f64>> {
+    let mut out = BTreeMap::new();
+    for name in requested {
+        out.insert(name.clone(), None);
+    }
+    out
+}
+
+fn project_features(
+    stored: &mut BTreeMap<String, Option<f64>>,
+    requested: &[String],
+) -> BTreeMap<String, Option<f64>> {
+    // Fast path: reuse decoded map directly when every requested key is present and sizes match.
+    if stored.len() == requested.len() && requested.iter().all(|name| stored.contains_key(name)) {
+        return std::mem::take(stored);
+    }
+    project_features_ref(stored, requested)
+}
+
+fn project_features_ref(
+    stored: &BTreeMap<String, Option<f64>>,
+    requested: &[String],
+) -> BTreeMap<String, Option<f64>> {
+    let mut out = BTreeMap::new();
+    for name in requested {
+        out.insert(name.clone(), stored.get(name).copied().flatten());
+    }
+    out
 }

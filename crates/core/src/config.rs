@@ -201,12 +201,10 @@ impl FeatureViewConfig {
 
     pub fn resolve_features(&self, requested: Option<&[String]>) -> FsResult<Vec<String>> {
         match requested {
-            None => Ok(self.features.iter().map(|f| f.name.clone()).collect()),
-            Some([]) => Ok(self.features.iter().map(|f| f.name.clone()).collect()),
+            None | Some([]) => Ok(self.features.iter().map(|f| f.name.clone()).collect()),
             Some(list) => {
-                let valid: HashSet<&str> = self.features.iter().map(|f| f.name.as_str()).collect();
                 for name in list {
-                    if !valid.contains(name.as_str()) {
+                    if !self.features.iter().any(|f| f.name == *name) {
                         return Err(FsError::Validation(format!(
                             "unknown feature '{}' in feature_view '{}'",
                             name, self.name

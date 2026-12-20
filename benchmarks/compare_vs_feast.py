@@ -246,6 +246,22 @@ def benchmark_isogi(tmp: Path) -> dict:
         # Let Postgres update planner stats before timing reads (applied equally to Feast).
         psql_exec("VACUUM ANALYZE online_features; VACUUM ANALYZE engine_tile_state; VACUUM ANALYZE offline_outbox;")
 
+        if os.environ.get("BENCH_EXPLAIN") == "1":
+            keys_sql = ",".join(f"'user_{i}'" for i in range(100))
+            env_pg = os.environ.copy()
+            if PG_PASSWORD:
+                env_pg["PGPASSWORD"] = PG_PASSWORD
+            exp = subprocess.run(
+                [
+                    "psql", "-h", PG_HOST, "-p", str(PG_PORT), "-U", PG_USER, "-d", PG_DB,
+                    "-c", f"EXPLAIN (ANALYZE, BUFFERS) SELECT entity_key, event_ts_ms, features FROM online_features WHERE feature_view = 'user_transactions_1h' AND entity_key = ANY(ARRAY[{keys_sql}]);",
+                ],
+                text=True,
+                capture_output=True,
+                env=env_pg,
+            )
+            print("  --- EXPLAIN 100 keys ---\n" + exp.stdout.strip())
+
         print(f"  startup={startup_ms:.0f}ms  ingest={ingest_eps:,.0f} ev/s  binary={file_size_mb(ISOGI_BIN):.1f}MB  rss_idle={rss_idle:.1f}MB")
 
         online = []
