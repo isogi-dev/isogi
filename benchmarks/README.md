@@ -43,6 +43,32 @@ Reproducible head-to-head benchmark comparing **Isogi** (v0.1, Rust) against **F
 - **Why multi-key Feast falls off sharply:** At 10 and 100 keys/request, Python per-entity protobuf decoding + request serialization dominates CPU inside Feast's HTTP workers.
 - **What this does *not* measure yet:** Remote network Postgres RTT, TLS, authentication, horizontal scaling, or Feast gRPC serving (`--type grpc`).
 
+## Public Linux CI Results (`ubuntu-latest`, 4 vCPU `x86_64`, 100k entities)
+
+Verified on GitHub Actions run [`50664758055`](https://github.com/isogi-dev/isogi/actions/runs/50664758055) (commit `19b0719`, Postgres 16 Docker service container, Feast tuned `--workers 4 --no-access-log --max-requests 0 --gc-freeze`):
+
+| Metric | Isogi (single binary) | Feast 0.69.0 (`4` workers) | Ratio |
+|---|---:|---:|---:|
+| Install / artifact size | **18.9 MB** | 562.2 MB (venv) | **29.7× smaller** |
+| Cold startup to `/health` | **55.5 ms** | 4,355.2 ms | **78.5× faster** |
+| Idle RSS memory | **54.0 MB** | 568.4 MB | **10.5× less** |
+| Post-load RSS memory | **224.5 MB** | 948.5 MB | **4.2× less** |
+| Write throughput | **11,778 raw events/s** | 6,373 pre-agg rows/s | **1.85× faster** |
+
+| Keys / req | Concurrency | Isogi QPS (p50 / p99) | Feast QPS (p50 / p99) | QPS Ratio |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | **2,140** (0.44 / 0.96 ms) | 818 (1.24 / 1.41 ms) | **2.6×** |
+| 1 | 16 | **6,773** (2.02 / 7.87 ms) | 1,879 (5.04 / 33.66 ms) | **3.6×** |
+| 1 | 64 | **8,286** (7.50 / 11.08 ms) | 1,697 (30.93 / 107.63 ms) | **4.9×** |
+| 10 | 1 | **1,964** (0.51 / 0.61 ms) | 615 (1.60 / 2.24 ms) | **3.2×** |
+| 10 | 16 | **5,829** (2.64 / 5.00 ms) | 1,447 (9.39 / 30.80 ms) | **4.0×** |
+| 10 | 64 | **6,615** (9.47 / 12.48 ms) | 1,394 (23.43 / 177.88 ms) | **4.7×** |
+| 100 | 1 | **1,055** (0.94 / 1.08 ms) | 201 (4.94 / 5.71 ms) | **5.3×** |
+| 100 | 16 | **2,670** (5.70 / 11.50 ms) | 420 (35.88 / 81.06 ms) | **6.4×** |
+| 100 | 64 | **2,373** (25.28 / 43.09 ms) | 404 (125.37 / 419.30 ms) | **5.9×** |
+
+*(Optimization note: reordering `online_features` PK from `(feature_view, entity_key)` to `(entity_key, feature_view)` cut 100-key Postgres `EXPLAIN ANALYZE` execution from `14.899 ms` / `99,900` rows discarded / `2,625` buffer hits to **`0.886 ms` / `0` rows discarded / `319` buffer hits**.)*
+
 ## Reproduce
 
 ```bash

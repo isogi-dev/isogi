@@ -146,6 +146,8 @@ Tested over real localhost TCP HTTP/1.1 keep-alive with Feast tuned (`--workers 
 | Online 10 keys (`c=64`) | **31,429 QPS** (`p99 2.19 ms`) | 2,246 QPS (`p99 71.49 ms`) | **14× QPS** |
 | Online 100 keys (`c=64`) | **17,457 QPS** (`p99 3.93 ms`) | 264 QPS (`p99 582.31 ms`) | **66× QPS** |
 
+Also verified on public **GitHub Actions `ubuntu-latest` (`4 vCPU x86_64`)** — run [`50664758055`](https://github.com/isogi-dev/isogi/actions/runs/50664758055): **29.7× smaller** (`18.9 MB`), **78.5× faster startup** (`55.5 ms`), **10.5× less idle RSS** (`54.0 MB`), **1.85× faster writes**, and **2.6×–6.4× higher QPS** across every `1/10/100`-key concurrency tier.
+
 ## Known v0.1 Scope & Next Milestones
 
 - **Dual-write durability:** `POST /v1/ingest` commits `online_features`, `engine_tile_state`, and `offline_outbox` atomically in one Postgres transaction (with in-memory engine rollback on commit failure). A background drainer flushes outbox batches into DuckDB idempotently by `outbox_id` and reports lag via `offline_outbox_pending` on `/health`.
