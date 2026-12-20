@@ -64,7 +64,7 @@ impl OnlineStore {
                 event_ts_ms  BIGINT NOT NULL,
                 updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 features     JSONB NOT NULL,
-                PRIMARY KEY (feature_view, entity_key)
+                PRIMARY KEY (entity_key, feature_view)
             )
             "#,
         )
@@ -172,7 +172,7 @@ impl OnlineStore {
                     $4::bigint[],
                     $5::jsonb[]
                 ) AS t(fv, en, ek, ts, feat)
-                ON CONFLICT (feature_view, entity_key) DO UPDATE
+                ON CONFLICT (entity_key, feature_view) DO UPDATE
                 SET entity_name = EXCLUDED.entity_name,
                     event_ts_ms = EXCLUDED.event_ts_ms,
                     updated_at  = NOW(),
