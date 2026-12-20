@@ -1,0 +1,118 @@
+name: Benchmark (Isogi vs Feast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      entities:
+        description: "Number of distinct user_id entities"
+        required: false
+        default: "100000"
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fs
+          POSTGRES_PASSWORD: fs
+          POSTGRES_DB: feature_store
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fs -d feature_store"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Print runner specs
+        run: |
+          echo "=== CPU ==="
+          lscpu | grep -E "Model name|CPU\(s\):|Architecture" || nproc
+          echo "=== RAM ==="
+          free -h
+          echo "=== OS ==="
+          uname -a
+
+      - name: Ensure psql client is installed
+        run: |
+          command -v psql >/dev/null || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install libduckdb
+        env:
+          DUCKDB_VERSION: v2.0.1
+        run: |
+          mkdir -p /tmp/libduckdb
+          curl -sSfL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-shared-libs-linux-amd64.tar.gz" | tar -xz -C /tmp/libduckdb
+          LIB_DIR="$(dirname "$(find /tmp/libduckdb -name 'libduckdb.so' -print -quit)")"
+          echo "DUCKDB_LIB_DIR=${LIB_DIR}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=${LIB_DIR}" >> "$GITHUB_ENV"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build Isogi release binaries
+        run: |
+          cargo build --release --bin isogi
+          cargo build --release -p isogi-server --example http_bench
+
+      - name: Install Feast baseline
+        run: |
+          python -m venv benchmarks/.venv
+          benchmarks/.venv/bin/pip install --upgrade pip
+          benchmarks/.venv/bin/pip install "feast[postgres]" psycopg2-binary
+
+      - name: Run Isogi vs Feast benchmark
+        env:
+          PG_HOST: 127.0.0.1
+          PG_PORT: "5432"
+          PG_DB: feature_store
+          PG_USER: fs
+          PG_PASSWORD: fs
+          BENCH_ENTITIES: ${{ inputs.entities || '100000' }}
+        run: |
+          benchmarks/.venv/bin/python benchmarks/compare_vs_feast.py
+
+      - name: Write job summary
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("benchmarks/results/latest.json").read_text())
+          iso, fst = data["isogi"], data["feast"]
+          print(f"## Isogi vs Feast ({data['entities']:,} entities — GitHub Actions `ubuntu-latest`)\n")
+          print("| Metric | Isogi | Feast 0.69.0 (4w) | Ratio |")
+          print("|---|---:|---:|---:|")
+          print(f"| Artifact size | **{iso['artifact_mb']} MB** | {fst['artifact_mb']} MB | {fst['artifact_mb']/iso['artifact_mb']:.1f}× smaller |")
+          print(f"| Cold startup | **{iso['startup_ms']} ms** | {fst['startup_ms']} ms | {fst['startup_ms']/iso['startup_ms']:.1f}× faster |")
+          print(f"| Idle RSS | **{iso['rss_idle_mb']} MB** | {fst['rss_idle_mb']} MB | {fst['rss_idle_mb']/iso['rss_idle_mb']:.1f}× less |")
+          print(f"| Loaded RSS | **{iso['rss_loaded_mb']} MB** | {fst['rss_loaded_mb']} MB | {fst['rss_loaded_mb']/iso['rss_loaded_mb']:.1f}× less |")
+          print(f"| Write speed | **{iso['ingest_eps']:,.0f} raw ev/s** | {fst['materialize_eps']:,.0f} rows/s | {iso['ingest_eps']/fst['materialize_eps']:.2f}× faster |\n")
+          print("| Keys/req | Conc | Isogi QPS | Feast QPS | QPS Ratio | Isogi p50/p99 | Feast p50/p99 |")
+          print("|---:|---:|---:|---:|---:|---:|---:|")
+          for i_row, f_row in zip(iso["online"], fst["online"]):
+              ratio = i_row["qps"] / max(f_row["qps"], 1e-9)
+              print(f"| {i_row['keys']} | {i_row['concurrency']} | **{i_row['qps']:,.0f}** | {f_row['qps']:,.0f} | **{ratio:.1f}×** | {i_row['p50_ms']:.2f} / {i_row['p99_ms']:.2f} ms | {f_row['p50_ms']:.2f} / {f_row['p99_ms']:.2f} ms |")
+          PY
+
+      - name: Upload raw benchmark JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: benchmarks/results/latest.json
