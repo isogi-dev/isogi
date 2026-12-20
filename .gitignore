@@ -3,3 +3,8 @@
 .env
 *.duckdb*
 .DS_Store
+/benchmarks/.venv/
+/benchmarks/data/
+/benchmarks/feast_repo/data/
+/benchmarks/feast_repo/feature_store.yaml
+/benchmarks/results/

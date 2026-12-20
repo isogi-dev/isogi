@@ -1,8 +1,12 @@
 # Isogi — Fast, Single-Binary Streaming Feature Store in Rust
 
-A lightweight, single-binary streaming feature store written in Rust, licensed under [Apache-2.0](LICENSE).
+[![CI](https://github.com/isogi-dev/isogi/actions/workflows/ci.yml/badge.svg)](https://github.com/isogi-dev/isogi/actions/workflows/ci.yml)
+![Status](https://img.shields.io/badge/status-v0.1.0--alpha-orange)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
-It ingests real-time events over HTTP, computes rolling-window (tiled) aggregations in memory (`SUM`, `COUNT`, `AVG`), and writes to:
+**Real-time rolling-window ML features in a single Rust binary — no Flink, no Spark, no Redis. Just Isogi + the Postgres you already run.**
+
+Built for teams that need sliding-window velocity features (like fraud/risk counters: `txn_count_1h`, `txn_sum_1h`, `txn_avg_1h`) with zero training-serving skew:
 1. **Postgres** (mandatory Online Store) for durable, low-latency online feature serving and rolling-window tile checkpoints.
 2. **DuckDB / Parquet** (Offline Store) via Arrow `RecordBatch` appends for historical storage and leak-free point-in-time (`ASOF LEFT JOIN`) training data retrieval.
 
@@ -128,11 +132,25 @@ cargo test --workspace --lib
 
 The end-to-end integration test (`crates/server/tests/mvp_e2e.rs`) ingests 5 events across multiple entities, verifies online features from Postgres, verifies leak-free point-in-time `ASOF LEFT JOIN` results from DuckDB, and verifies rolling-window recovery from Postgres checkpoints on restart.
 
+## Benchmarks (Isogi vs Feast 0.69.0, 100k entities, same Postgres 16)
+
+Tested over real localhost TCP HTTP/1.1 keep-alive with Feast tuned (`--workers 4 --no-access-log --max-requests 0 --gc-freeze`) — full table, specs, and caveats in [benchmarks/README.md](benchmarks/README.md).
+
+| Metric | Isogi (single binary) | Feast 0.69.0 (`4` workers) | Ratio |
+|---|---:|---:|---:|
+| Deploy artifact | **15.3 MB** | 523.9 MB (venv) | **34× smaller** |
+| Cold startup | **58 ms** | 1,526 ms | **26× faster** |
+| Idle / loaded RSS | **33.5 / 178.6 MB** | 307.6 / 515.0 MB | **9.2× / 2.9× less** |
+| Write throughput | **54,560 raw ev/s** | 29,882 pre-agg rows/s | **1.8× faster** |
+| Online 1 key (`c=64`) | **33,701 QPS** (`p99 2.18 ms`) | 8,940 QPS (`p99 15.54 ms`) | **3.8× QPS** |
+| Online 10 keys (`c=64`) | **31,429 QPS** (`p99 2.19 ms`) | 2,246 QPS (`p99 71.49 ms`) | **14× QPS** |
+| Online 100 keys (`c=64`) | **17,457 QPS** (`p99 3.93 ms`) | 264 QPS (`p99 582.31 ms`) | **66× QPS** |
+
 ## Known v0.1 Scope & Next Milestones
 
 - **Dual-write durability:** `POST /v1/ingest` commits `online_features`, `engine_tile_state`, and `offline_outbox` atomically in one Postgres transaction (with in-memory engine rollback on commit failure). A background drainer flushes outbox batches into DuckDB idempotently by `outbox_id` and reports lag via `offline_outbox_pending` on `/health`.
-- **Benchmarks:** Reproducible ingest throughput and online lookup latency benchmarks comparing against Feast.
-- **Streaming sources:** Pluggable Kafka/Kinesis consumers alongside HTTP ingest.
+- **Observability & sources:** Structured `tracing` logs, Prometheus `/metrics`, richer aggregations (`min`, `max`), and pluggable Kafka/Redpanda sources alongside HTTP ingest.
+- **Scale:** Single-node in-memory engine today; sharding/horizontal scale and remote-network/gRPC benchmarks are future milestones.
 
 ## Contributing & License
 

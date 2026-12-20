@@ -31,3 +31,10 @@ Hard-won lessons and subtle invariants worth keeping in mind while developing **
 - **Schema evolution for existing DuckDB files:** `OfflineStore::init_schema` runs `ALTER TABLE offline_feature_history ADD COLUMN IF NOT EXISTS outbox_id BIGINT;` so pre-outbox `.duckdb` files keep working.
 - **Eventual offline consistency:** After `POST /v1/ingest`, rows live durably in Postgres `offline_outbox` and drain asynchronously into DuckDB (`Notify` + `250ms` poll + startup drain + graceful shutdown flush). Tests querying `/v1/features/offline` immediately after ingest must call `state.drain_outbox_once().await` first. Monitor backlog via `offline_outbox_pending` on `GET /health`.
 - **Window boundaries:** With `tile_size = 1m` and `window = 1h`, the engine keeps exactly 60 tiles `[max_tile - 59m ..= max_tile]`. Late events older than that horizon are dropped (`dropped_late`).
+
+## Benchmarking Gotchas
+
+- **Run `VACUUM ANALYZE` after bulk seeding:** Without it, Postgres autovacuum/autoanalyze can trigger mid-benchmark and cause massive transient spikes (we saw `104 QPS → 22,722 QPS` mid-run before adding `VACUUM ANALYZE`). Always run it equally for both Isogi and Feast.
+- **Feast 0.69.0 Postgres config requirements:** Pydantic requires `password: ""` even for trust auth, and local non-SSL Postgres requires `sslmode: disable`.
+- **Feast default `--max-requests 1000`:** Left at default, `feast serve` restarts its Python worker every 1,000 requests (causing ~270ms p99 spikes and connection resets under load). Pass `--no-access-log --workers 4 --max-requests 0 --gc-freeze` for a fair comparison.
+- **Python 3.15 vs 3.11:** Use Python 3.11 (`benchmarks/.venv`) for Feast wheels (`pyarrow`, `numpy`, `psycopg`).
