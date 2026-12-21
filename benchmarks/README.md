@@ -68,27 +68,27 @@ Reproducible head-to-head benchmark comparing **Isogi** (v0.1, Rust) against **F
 
 ## Public Linux CI Results (`ubuntu-latest`, 4 vCPU `x86_64`, 100k entities)
 
-Verified on GitHub Actions run [`50664758055`](https://github.com/isogi-dev/isogi/actions/runs/50664758055) (commit `19b0719`, Postgres 16 Docker service container, Feast tuned `--workers 4 --no-access-log --max-requests 0 --gc-freeze`):
+Verified on GitHub Actions run [`50863455552`](https://github.com/isogi-dev/isogi/actions/runs/50863455552) (commit `a964052`, Postgres 16 Docker service container, Feast tuned `--workers 4 --no-access-log --max-requests 0 --gc-freeze`):
 
-| Metric | Isogi (single binary) | Feast 0.69.0 (`4` workers) | Ratio |
+| Metric | Isogi (PG-only) | Isogi (`--read-cache`) | Feast 0.69.0 (`4`w) |
 |---|---:|---:|---:|
-| Install / artifact size | **18.9 MB** | 562.2 MB (venv) | **29.7× smaller** |
-| Cold startup to `/health` | **55.5 ms** | 4,355.2 ms | **78.5× faster** |
-| Idle RSS memory | **54.0 MB** | 568.4 MB | **10.5× less** |
-| Post-load RSS memory | **224.5 MB** | 948.5 MB | **4.2× less** |
-| Write throughput | **11,778 raw events/s** | 6,373 pre-agg rows/s | **1.85× faster** |
+| Install / artifact size | **18.9 MB** | **18.9 MB** | 562.2 MB (venv) |
+| Cold startup to `/health` | **54.5 ms** | **51.8 ms** | 3,684.8 ms |
+| Idle RSS memory | **53.8 MB** | **54.0 MB** | 419.6 MB |
+| Post-load RSS memory | **227.7 MB** | **287.9 MB** | 951.4 MB |
+| Write throughput | **13,398 raw ev/s** | **14,139 raw ev/s** | 8,195 pre-agg rows/s |
 
-| Keys / req | Concurrency | Isogi QPS (p50 / p99) | Feast QPS (p50 / p99) | QPS Ratio |
-|---:|---:|---:|---:|---:|
-| 1 | 1 | **2,140** (0.44 / 0.96 ms) | 818 (1.24 / 1.41 ms) | **2.6×** |
-| 1 | 16 | **6,773** (2.02 / 7.87 ms) | 1,879 (5.04 / 33.66 ms) | **3.6×** |
-| 1 | 64 | **8,286** (7.50 / 11.08 ms) | 1,697 (30.93 / 107.63 ms) | **4.9×** |
-| 10 | 1 | **1,964** (0.51 / 0.61 ms) | 615 (1.60 / 2.24 ms) | **3.2×** |
-| 10 | 16 | **5,829** (2.64 / 5.00 ms) | 1,447 (9.39 / 30.80 ms) | **4.0×** |
-| 10 | 64 | **6,615** (9.47 / 12.48 ms) | 1,394 (23.43 / 177.88 ms) | **4.7×** |
-| 100 | 1 | **1,055** (0.94 / 1.08 ms) | 201 (4.94 / 5.71 ms) | **5.3×** |
-| 100 | 16 | **2,670** (5.70 / 11.50 ms) | 420 (35.88 / 81.06 ms) | **6.4×** |
-| 100 | 64 | **2,373** (25.28 / 43.09 ms) | 404 (125.37 / 419.30 ms) | **5.9×** |
+| Keys / req | Conc | Isogi PG QPS (p50 / p99) | Isogi `--read-cache` QPS (p50 / p99) | Feast QPS (p50 / p99) | Cache vs Feast |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 3,069 (0.32 / 0.51 ms) | **21,231** (0.05 / 0.07 ms) | 809 (1.12 / 1.48 ms) | **26.2×** |
+| 1 | 16 | 10,845 (1.20 / 5.77 ms) | **102,994** (0.13 / 0.51 ms) | 2,204 (5.83 / 20.54 ms) | **46.7×** |
+| 1 | 64 | 13,174 (4.70 / 7.92 ms) | **130,710** (0.43 / 1.42 ms) | 2,259 (24.98 / 79.84 ms) | **57.9×** |
+| 10 | 1 | 2,649 (0.36 / 0.65 ms) | **25,028** (0.04 / 0.06 ms) | 644 (1.52 / 1.81 ms) | **38.8×** |
+| 10 | 16 | 8,961 (1.69 / 3.80 ms) | **74,788** (0.19 / 0.50 ms) | 1,807 (8.43 / 18.32 ms) | **41.4×** |
+| 10 | 64 | 10,061 (6.22 / 8.95 ms) | **96,178** (0.65 / 1.28 ms) | 1,433 (36.36 / 137.02 ms) | **67.1×** |
+| 100 | 1 | 1,107 (0.88 / 1.35 ms) | **9,983** (0.10 / 0.13 ms) | 234 (4.24 / 4.68 ms) | **42.7×** |
+| 100 | 16 | 3,243 (4.70 / 9.00 ms) | **27,464** (0.55 / 1.03 ms) | 473 (27.31 / 86.03 ms) | **58.1×** |
+| 100 | 64 | 3,507 (17.36 / 26.09 ms) | **27,069** (2.03 / 4.62 ms) | 508 (103.63 / 337.72 ms) | **53.3×** |
 
 *(Optimization note: reordering `online_features` PK from `(feature_view, entity_key)` to `(entity_key, feature_view)` cut 100-key Postgres `EXPLAIN ANALYZE` execution from `14.899 ms` / `99,900` rows discarded / `2,625` buffer hits to **`0.886 ms` / `0` rows discarded / `319` buffer hits**.)*
 

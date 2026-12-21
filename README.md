@@ -148,7 +148,7 @@ Tested over real localhost TCP HTTP/1.1 keep-alive with Feast tuned (`--workers 
 | Online 10 keys (`c=64`) | 31,153 QPS (`p99 2.23 ms`) | **172,599 QPS (`p99 0.60 ms`)** | 1,894 QPS (`p99 80.53 ms`) |
 | Online 100 keys (`c=64`) | 21,635 QPS (`p99 3.52 ms`) | **117,172 QPS (`p99 0.68 ms`)** | 259 QPS (`p99 446.12 ms`) |
 
-Also verified on public **GitHub Actions `ubuntu-latest` (`4 vCPU x86_64`)** — run [`50664758055`](https://github.com/isogi-dev/isogi/actions/runs/50664758055): **29.7× smaller** (`18.9 MB`), **78.5× faster startup** (`55.5 ms`), **10.5× less idle RSS** (`54.0 MB`), **1.85× faster writes**, and **2.6×–6.4× higher QPS** across every `1/10/100`-key concurrency tier.
+Also verified on public **GitHub Actions `ubuntu-latest` (`4 vCPU x86_64`)** — run [`50863455552`](https://github.com/isogi-dev/isogi/actions/runs/50863455552): **29.7× smaller** (`18.9 MB`), **71× faster startup** (`51.8 ms`), **1.7× faster writes** (`14,139 ev/s`), **`130,710 QPS`** at 1 key `c=64` with `--read-cache` (**57.9× Feast**, **9.9× PG-only**), and **27,069 QPS** at 100 keys `c=64` (**53.3× Feast**, `p99 4.62 ms`).
 
 ## Known v0.1 Scope & Next Milestones
 
