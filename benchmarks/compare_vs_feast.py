@@ -185,10 +185,12 @@ online_store:
     )
 
 
-def benchmark_isogi(tmp: Path) -> dict:
-    print(f"\n=== Benchmarking Isogi ({NUM_ENTITIES:,} entities) ===")
+def benchmark_isogi(tmp: Path, read_cache: bool = False) -> dict:
+    mode_label = "isogi_cache" if read_cache else "isogi"
+    heading = "Isogi + --read-cache" if read_cache else "Isogi (Postgres-only)"
+    print(f"\n=== Benchmarking {heading} ({NUM_ENTITIES:,} entities) ===")
     cleanup_isogi_pg()
-    duckdb_path = tmp / "isogi.duckdb"
+    duckdb_path = tmp / f"{mode_label}.duckdb"
     env = os.environ.copy()
     env.setdefault("DUCKDB_LIB_DIR", "/opt/homebrew/opt/duckdb/lib")
     env.setdefault("DYLD_LIBRARY_PATH", "/opt/homebrew/opt/duckdb/lib")
@@ -202,14 +204,18 @@ def benchmark_isogi(tmp: Path) -> dict:
     )
     cleanup_isogi_pg()
 
+    serve_cmd = [
+        str(ISOGI_BIN), "serve",
+        "--config", str(ROOT / "features.yaml"),
+        "--database-url", DATABASE_URL,
+        "--duckdb-path", str(duckdb_path),
+        "--bind", ISOGI_ADDR,
+    ]
+    if read_cache:
+        serve_cmd.extend(["--read-cache", "--read-cache-max-entries", str(max(NUM_ENTITIES, 250_000))])
+
     proc = subprocess.Popen(
-        [
-            str(ISOGI_BIN), "serve",
-            "--config", str(ROOT / "features.yaml"),
-            "--database-url", DATABASE_URL,
-            "--duckdb-path", str(duckdb_path),
-            "--bind", ISOGI_ADDR,
-        ],
+        serve_cmd,
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -246,7 +252,7 @@ def benchmark_isogi(tmp: Path) -> dict:
         # Let Postgres update planner stats before timing reads (applied equally to Feast).
         psql_exec("VACUUM ANALYZE online_features; VACUUM ANALYZE engine_tile_state; VACUUM ANALYZE offline_outbox;")
 
-        if os.environ.get("BENCH_EXPLAIN") == "1":
+        if not read_cache and os.environ.get("BENCH_EXPLAIN") == "1":
             keys_sql = ",".join(f"'user_{i}'" for i in range(100))
             env_pg = os.environ.copy()
             if PG_PASSWORD:
@@ -274,7 +280,7 @@ def benchmark_isogi(tmp: Path) -> dict:
                     reqs = min(reqs, 1000)
                 r = run_http_bench(
                     ISOGI_ADDR, "/v1/features/online", body, conc, reqs,
-                    f"isogi_online_{keys_n}k_c{conc}", tmp,
+                    f"{mode_label}_online_{keys_n}k_c{conc}", tmp,
                 )
                 print(f"  {r['label']:<26} qps={r['qps']:>9.1f}  p50={r['p50_ms']:>6.2f}ms  p95={r['p95_ms']:>6.2f}ms  p99={r['p99_ms']:>6.2f}ms")
                 online.append({"keys": keys_n, **r})
@@ -383,13 +389,15 @@ def main():
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="isogi-vs-feast-") as td:
         tmp = Path(td)
-        isogi_res = benchmark_isogi(tmp)
+        isogi_res = benchmark_isogi(tmp, read_cache=False)
+        isogi_cache_res = benchmark_isogi(tmp, read_cache=True)
         feast_res = benchmark_feast(tmp)
 
     summary = {
         "entities": NUM_ENTITIES,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "isogi": isogi_res,
+        "isogi_cache": isogi_cache_res,
         "feast": feast_res,
     }
     out_file = RESULTS_DIR / "latest.json"

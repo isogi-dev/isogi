@@ -41,8 +41,11 @@ async fn send_json(
     (status, json)
 }
 
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn mvp_e2e_ingest_online_offline_and_recovery() {
+    let _guard = TEST_LOCK.lock().await;
     let db_url = test_database_url();
     let cfg = sample_config();
 
@@ -201,7 +204,134 @@ async fn mvp_e2e_ingest_online_offline_and_recovery() {
     );
 }
 
+#[tokio::test]
+async fn read_cache_write_through_miss_fill_and_subset_safety() {
+    let _guard = TEST_LOCK.lock().await;
+    let db_url = test_database_url();
+    let view_name = "cache_test_transactions_1h";
+    let cfg = FeatureConfig::from_yaml_str(&format!(
+        r#"
+project: cache_test
+entities:
+  - name: user_id
+    value_type: string
+feature_views:
+  - name: {view_name}
+    entity: user_id
+    tile_size: 1m
+    features:
+      - name: txn_count_1h
+        aggregation: count
+        field: amount
+        window: 1h
+      - name: txn_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+"#
+    ))
+    .expect("valid cache test config");
+    sqlx_cleanup_view(&db_url, view_name).await;
+
+    // 1. Write-through cache populated on ingest.
+    let state = AppState::init_with_cache(cfg.clone(), &db_url, None, Some(1_024))
+        .await
+        .expect("init AppState with read cache");
+    let app = build_router(state);
+
+    let ingest_payload = json!({
+        "events": [
+            { "entity_key": "user_1", "timestamp": "2026-12-19T12:00:00Z", "values": { "amount": 42.0 } }
+        ]
+    });
+    let (status, _) = send_json(app.clone(), "POST", "/v1/ingest", Some(ingest_payload)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = send_json(
+        app.clone(),
+        "POST",
+        "/v1/features/online",
+        Some(json!({
+            "feature_view": view_name,
+            "entity_keys": ["user_1", "unknown_user"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: OnlineFeaturesResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        resp.results[0].features.get("txn_sum_1h"),
+        Some(&Some(42.0))
+    );
+    assert_eq!(resp.results[1].event_ts_ms, None);
+
+    let (_, health) = send_json(app, "GET", "/health", None).await;
+    assert_eq!(health["read_cache"]["enabled"], true);
+    assert_eq!(health["read_cache"]["hits"], 1);
+    assert_eq!(health["read_cache"]["misses"], 1);
+    // Only positive hits are cached (unknown_user must not occupy a slot).
+    assert_eq!(health["read_cache"]["entries"], 1);
+
+    // 2. Restart with an empty cache: subset query must still fill full vector from Postgres.
+    let restarted = AppState::init_with_cache(cfg, &db_url, None, Some(1_024))
+        .await
+        .expect("reinit AppState with empty read cache");
+    let restarted_app = build_router(restarted);
+
+    let (status, body) = send_json(
+        restarted_app.clone(),
+        "POST",
+        "/v1/features/online",
+        Some(json!({
+            "feature_view": view_name,
+            "entity_keys": ["user_1"],
+            "features": ["txn_count_1h"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sub: OnlineFeaturesResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(sub.results[0].features.len(), 1);
+    assert_eq!(
+        sub.results[0].features.get("txn_count_1h"),
+        Some(&Some(1.0))
+    );
+
+    // Subsequent full query must hit cache and still return the exact txn_sum_1h.
+    let (status, body) = send_json(
+        restarted_app.clone(),
+        "POST",
+        "/v1/features/online",
+        Some(json!({
+            "feature_view": view_name,
+            "entity_keys": ["user_1"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let full: OnlineFeaturesResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        full.results[0].features.get("txn_count_1h"),
+        Some(&Some(1.0))
+    );
+    assert_eq!(
+        full.results[0].features.get("txn_sum_1h"),
+        Some(&Some(42.0))
+    );
+
+    let (_, health2) = send_json(restarted_app, "GET", "/health", None).await;
+    assert_eq!(health2["read_cache"]["misses"], 1);
+    assert_eq!(health2["read_cache"]["hits"], 1);
+    assert_eq!(health2["read_cache"]["entries"], 1);
+
+    sqlx_cleanup_view(&db_url, view_name).await;
+}
+
 async fn sqlx_cleanup(db_url: &str) {
+    sqlx_cleanup_view(db_url, "user_transactions_1h").await;
+}
+
+async fn sqlx_cleanup_view(db_url: &str, view_name: &str) {
     let online = isogi_store_online::OnlineStore::connect(db_url)
         .await
         .expect("connect Postgres for cleanup");
@@ -210,15 +340,18 @@ async fn sqlx_cleanup(db_url: &str) {
         .await
         .expect("migrate Postgres before cleanup");
     let pool = online.pool();
-    sqlx::query("DELETE FROM online_features WHERE feature_view = 'user_transactions_1h'")
+    sqlx::query("DELETE FROM online_features WHERE feature_view = $1")
+        .bind(view_name)
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM engine_tile_state WHERE feature_view = 'user_transactions_1h'")
+    sqlx::query("DELETE FROM engine_tile_state WHERE feature_view = $1")
+        .bind(view_name)
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM offline_outbox WHERE feature_view = 'user_transactions_1h'")
+    sqlx::query("DELETE FROM offline_outbox WHERE feature_view = $1")
+        .bind(view_name)
         .execute(pool)
         .await
         .unwrap();

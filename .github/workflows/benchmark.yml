@@ -96,20 +96,19 @@ jobs:
           from pathlib import Path
 
           data = json.loads(Path("benchmarks/results/latest.json").read_text())
-          iso, fst = data["isogi"], data["feast"]
+          iso, iso_c, fst = data["isogi"], data["isogi_cache"], data["feast"]
           print(f"## Isogi vs Feast ({data['entities']:,} entities — GitHub Actions `ubuntu-latest`)\n")
-          print("| Metric | Isogi | Feast 0.69.0 (4w) | Ratio |")
+          print("| Metric | Isogi (PG) | Isogi (`--read-cache`) | Feast 0.69.0 (4w) |")
           print("|---|---:|---:|---:|")
-          print(f"| Artifact size | **{iso['artifact_mb']} MB** | {fst['artifact_mb']} MB | {fst['artifact_mb']/iso['artifact_mb']:.1f}× smaller |")
-          print(f"| Cold startup | **{iso['startup_ms']} ms** | {fst['startup_ms']} ms | {fst['startup_ms']/iso['startup_ms']:.1f}× faster |")
-          print(f"| Idle RSS | **{iso['rss_idle_mb']} MB** | {fst['rss_idle_mb']} MB | {fst['rss_idle_mb']/iso['rss_idle_mb']:.1f}× less |")
-          print(f"| Loaded RSS | **{iso['rss_loaded_mb']} MB** | {fst['rss_loaded_mb']} MB | {fst['rss_loaded_mb']/iso['rss_loaded_mb']:.1f}× less |")
-          print(f"| Write speed | **{iso['ingest_eps']:,.0f} raw ev/s** | {fst['materialize_eps']:,.0f} rows/s | {iso['ingest_eps']/fst['materialize_eps']:.2f}× faster |\n")
-          print("| Keys/req | Conc | Isogi QPS | Feast QPS | QPS Ratio | Isogi p50/p99 | Feast p50/p99 |")
-          print("|---:|---:|---:|---:|---:|---:|---:|")
-          for i_row, f_row in zip(iso["online"], fst["online"]):
-              ratio = i_row["qps"] / max(f_row["qps"], 1e-9)
-              print(f"| {i_row['keys']} | {i_row['concurrency']} | **{i_row['qps']:,.0f}** | {f_row['qps']:,.0f} | **{ratio:.1f}×** | {i_row['p50_ms']:.2f} / {i_row['p99_ms']:.2f} ms | {f_row['p50_ms']:.2f} / {f_row['p99_ms']:.2f} ms |")
+          print(f"| Artifact size | **{iso['artifact_mb']} MB** | **{iso_c['artifact_mb']} MB** | {fst['artifact_mb']} MB |")
+          print(f"| Cold startup | **{iso['startup_ms']} ms** | **{iso_c['startup_ms']} ms** | {fst['startup_ms']} ms |")
+          print(f"| Idle RSS | **{iso['rss_idle_mb']} MB** | **{iso_c['rss_idle_mb']} MB** | {fst['rss_idle_mb']} MB |")
+          print(f"| Loaded RSS | **{iso['rss_loaded_mb']} MB** | **{iso_c['rss_loaded_mb']} MB** | {fst['rss_loaded_mb']} MB |")
+          print(f"| Write speed | **{iso['ingest_eps']:,.0f} ev/s** | **{iso_c['ingest_eps']:,.0f} ev/s** | {fst['materialize_eps']:,.0f} rows/s |\n")
+          print("| Keys/req | Conc | Isogi PG QPS (p50/p99) | Isogi Cache QPS (p50/p99) | Feast QPS (p50/p99) |")
+          print("|---:|---:|---:|---:|---:|")
+          for i_row, c_row, f_row in zip(iso["online"], iso_c["online"], fst["online"]):
+              print(f"| {i_row['keys']} | {i_row['concurrency']} | {i_row['qps']:,.0f} ({i_row['p50_ms']:.2f}/{i_row['p99_ms']:.2f} ms) | **{c_row['qps']:,.0f}** ({c_row['p50_ms']:.2f}/{c_row['p99_ms']:.2f} ms) | {f_row['qps']:,.0f} ({f_row['p50_ms']:.2f}/{f_row['p99_ms']:.2f} ms) |")
           PY
 
       - name: Upload raw benchmark JSON

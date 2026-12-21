@@ -73,6 +73,8 @@ cargo run --bin isogi -- serve \
   --bind 127.0.0.1:8080
 ```
 
+For single-node deployments, add `--read-cache` (or `READ_CACHE=1`, optionally `--read-cache-max-entries 250000`) to enable the bounded, sharded in-memory read-through / write-through cache in front of Postgres. Cache hit/miss/eviction counters are exposed under `read_cache` on `GET /health`.
+
 ### 5. Ingest events & query features
 
 ```bash
@@ -136,15 +138,15 @@ The end-to-end integration test (`crates/server/tests/mvp_e2e.rs`) ingests 5 eve
 
 Tested over real localhost TCP HTTP/1.1 keep-alive with Feast tuned (`--workers 4 --no-access-log --max-requests 0 --gc-freeze`) — full table, specs, and caveats in [benchmarks/README.md](benchmarks/README.md).
 
-| Metric | Isogi (single binary) | Feast 0.69.0 (`4` workers) | Ratio |
+| Metric | Isogi (PG) | Isogi (`--read-cache`) | Feast 0.69.0 (`4`w) |
 |---|---:|---:|---:|
-| Deploy artifact | **15.3 MB** | 523.9 MB (venv) | **34× smaller** |
-| Cold startup | **58 ms** | 1,526 ms | **26× faster** |
-| Idle / loaded RSS | **33.5 / 178.6 MB** | 307.6 / 515.0 MB | **9.2× / 2.9× less** |
-| Write throughput | **54,560 raw ev/s** | 29,882 pre-agg rows/s | **1.8× faster** |
-| Online 1 key (`c=64`) | **33,701 QPS** (`p99 2.18 ms`) | 8,940 QPS (`p99 15.54 ms`) | **3.8× QPS** |
-| Online 10 keys (`c=64`) | **31,429 QPS** (`p99 2.19 ms`) | 2,246 QPS (`p99 71.49 ms`) | **14× QPS** |
-| Online 100 keys (`c=64`) | **17,457 QPS** (`p99 3.93 ms`) | 264 QPS (`p99 582.31 ms`) | **66× QPS** |
+| Deploy artifact | **15.3 MB** | **15.3 MB** | 523.9 MB (venv) |
+| Cold startup | **61 ms** | **56 ms** | 1,546 ms |
+| Idle / loaded RSS | **33.5 / 179.0 MB** | **33.6 / 244.9 MB** | 361.2 / 513.6 MB |
+| Write throughput | **56,771 raw ev/s** | **56,129 raw ev/s** | 23,570 pre-agg rows/s |
+| Online 1 key (`c=16`) | 33,489 QPS (`p99 0.57 ms`) | **193,193 QPS (`p99 0.14 ms`)** | 8,236 QPS (`p99 5.13 ms`) |
+| Online 10 keys (`c=64`) | 31,153 QPS (`p99 2.23 ms`) | **172,599 QPS (`p99 0.60 ms`)** | 1,894 QPS (`p99 80.53 ms`) |
+| Online 100 keys (`c=64`) | 21,635 QPS (`p99 3.52 ms`) | **117,172 QPS (`p99 0.68 ms`)** | 259 QPS (`p99 446.12 ms`) |
 
 Also verified on public **GitHub Actions `ubuntu-latest` (`4 vCPU x86_64`)** — run [`50664758055`](https://github.com/isogi-dev/isogi/actions/runs/50664758055): **29.7× smaller** (`18.9 MB`), **78.5× faster startup** (`55.5 ms`), **10.5× less idle RSS** (`54.0 MB`), **1.85× faster writes**, and **2.6×–6.4× higher QPS** across every `1/10/100`-key concurrency tier.
 

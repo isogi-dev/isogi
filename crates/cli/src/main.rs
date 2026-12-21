@@ -8,19 +8,23 @@ use isogi_server::{AppState, serve};
 use isogi_store_offline::OfflineStore;
 use isogi_store_online::OnlineStore;
 
+const DEFAULT_READ_CACHE_MAX_ENTRIES: usize = 250_000;
+
 const USAGE: &str = "\
 isogi — fast, single-binary streaming feature store in Rust
 
 USAGE:
   isogi apply --config <features.yaml> --database-url <url>
-  isogi serve --config <features.yaml> --database-url <url> [--duckdb-path <path>] [--bind <addr>]
+  isogi serve --config <features.yaml> --database-url <url> [--duckdb-path <path>] [--bind <addr>] [--read-cache] [--read-cache-max-entries <n>]
   isogi materialize --duckdb-path <path> --output <file.parquet> [--feature-view <name>]
 
 ENV DEFAULTS:
-  FEATURES_CONFIG   default: features.yaml
-  DATABASE_URL      required for apply/serve if --database-url is omitted
-  DUCKDB_PATH       default: data/offline.duckdb
-  BIND_ADDR         default: 127.0.0.1:8080
+  FEATURES_CONFIG        default: features.yaml
+  DATABASE_URL           required for apply/serve if --database-url is omitted
+  DUCKDB_PATH            default: data/offline.duckdb
+  BIND_ADDR              default: 127.0.0.1:8080
+  READ_CACHE             set to 1/true to enable optional in-memory read-through cache
+  READ_CACHE_MAX_ENTRIES default: 250000
 ";
 
 fn take_flag(args: &[String], flag: &str) -> FsResult<Option<String>> {
@@ -95,8 +99,32 @@ async fn run() -> FsResult<()> {
             let bind_addr = take_flag(rest, "--bind")?
                 .or_else(|| env::var("BIND_ADDR").ok())
                 .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+            let read_cache_enabled = rest.iter().any(|a| a == "--read-cache")
+                || env::var("READ_CACHE")
+                    .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+                    .unwrap_or(false);
+            let read_cache_cap = if read_cache_enabled {
+                let raw = take_flag(rest, "--read-cache-max-entries")?
+                    .or_else(|| env::var("READ_CACHE_MAX_ENTRIES").ok());
+                let cap = match raw {
+                    Some(s) => s.parse::<usize>().map_err(|_| {
+                        FsError::Config(format!("invalid --read-cache-max-entries value '{s}'"))
+                    })?,
+                    None => DEFAULT_READ_CACHE_MAX_ENTRIES,
+                };
+                if cap == 0 {
+                    return Err(FsError::Config(
+                        "--read-cache-max-entries must be greater than 0".into(),
+                    ));
+                }
+                Some(cap)
+            } else {
+                None
+            };
             let config = FeatureConfig::from_path(&cfg_path)?;
-            let state = AppState::init(config, &db_url, Some(&duckdb_path)).await?;
+            let state =
+                AppState::init_with_cache(config, &db_url, Some(&duckdb_path), read_cache_cap)
+                    .await?;
             serve(state, &bind_addr).await
         }
         "materialize" => {

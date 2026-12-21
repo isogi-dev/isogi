@@ -1,3 +1,6 @@
+pub mod cache;
+
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,9 +10,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use cache::OnlineCache;
 use isogi_core::{
     FeatureConfig, FsError, FsResult, IngestRequest, IngestResponse, OfflineFeaturesRequest,
-    OfflineFeaturesResponse, OnlineFeaturesRequest, OnlineFeaturesResponse,
+    OfflineFeaturesResponse, OnlineFeatureRow, OnlineFeaturesRequest, OnlineFeaturesResponse,
 };
 use isogi_engine::StreamingEngine;
 use isogi_store_offline::OfflineStore;
@@ -32,6 +36,7 @@ pub struct AppState {
     /// Serializes draining so only one worker flushes `offline_outbox` into DuckDB at a time.
     drain_lock: Arc<AsyncMutex<()>>,
     outbox_notify: Arc<Notify>,
+    read_cache: Option<Arc<OnlineCache>>,
 }
 
 impl AppState {
@@ -39,6 +44,15 @@ impl AppState {
         config: FeatureConfig,
         database_url: &str,
         duckdb_path: Option<&Path>,
+    ) -> FsResult<Self> {
+        Self::init_with_cache(config, database_url, duckdb_path, None).await
+    }
+
+    pub async fn init_with_cache(
+        config: FeatureConfig,
+        database_url: &str,
+        duckdb_path: Option<&Path>,
+        read_cache_max_entries: Option<usize>,
     ) -> FsResult<Self> {
         config.validate()?;
 
@@ -56,6 +70,8 @@ impl AppState {
             engine.restore_checkpoints(checkpoints)?;
         }
 
+        let read_cache = read_cache_max_entries.map(|cap| Arc::new(OnlineCache::new(cap)));
+
         Ok(Self {
             config: Arc::new(config),
             engine: Arc::new(Mutex::new(engine)),
@@ -64,6 +80,7 @@ impl AppState {
             ingest_lock: Arc::new(AsyncMutex::new(())),
             drain_lock: Arc::new(AsyncMutex::new(())),
             outbox_notify: Arc::new(Notify::new()),
+            read_cache,
         })
     }
 
@@ -168,11 +185,26 @@ async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, ApiE
         .iter()
         .map(|v| v.name.as_str())
         .collect();
+    let cache_json = match &state.read_cache {
+        Some(cache) => {
+            let s = cache.stats();
+            json!({
+                "enabled": s.enabled,
+                "entries": s.entries,
+                "max_entries": s.max_entries,
+                "hits": s.hits,
+                "misses": s.misses,
+                "evictions": s.evictions,
+            })
+        }
+        None => json!({ "enabled": false }),
+    };
     Ok(Json(json!({
         "status": "ok",
         "project": state.config.project,
         "feature_views": views,
         "offline_outbox_pending": pending,
+        "read_cache": cache_json,
     })))
 }
 
@@ -211,7 +243,13 @@ async fn ingest(
             )
             .await
         {
-            Ok(queued) => (batch_result, queued),
+            Ok(queued) => {
+                // Write-through to cache only after Postgres commit succeeds.
+                if let Some(cache) = &state.read_cache {
+                    cache.apply_updates(&batch_result.online_updates);
+                }
+                (batch_result, queued)
+            }
             Err(err) => {
                 if let Ok(mut engine) = state.engine.lock() {
                     engine.rollback(rollback);
@@ -241,10 +279,53 @@ async fn get_online_features(
         .ok_or_else(|| FsError::NotFound(format!("unknown feature_view '{}'", req.feature_view)))?;
     let requested = view.resolve_features(req.features.as_deref())?;
 
-    let results = state
-        .online
-        .get_online_features(&view.name, &req.entity_keys, &requested)
-        .await?;
+    let results = if let Some(cache) = &state.read_cache {
+        let mut results: Vec<Option<OnlineFeatureRow>> = Vec::with_capacity(req.entity_keys.len());
+        let mut miss_positions = Vec::new();
+        let mut miss_keys = Vec::new();
+
+        for (pos, key) in req.entity_keys.iter().enumerate() {
+            if let Some(row) = cache.get(&view.name, key, &requested) {
+                results.push(Some(row));
+            } else {
+                results.push(None);
+                miss_positions.push(pos);
+                miss_keys.push(key.clone());
+            }
+        }
+
+        if !miss_keys.is_empty() {
+            // Always fetch the full feature set on a cache miss so subset queries never poison
+            // the cache with partial feature vectors.
+            let all_features: Vec<String> = view.features.iter().map(|f| f.name.clone()).collect();
+            let fetched = state
+                .online
+                .get_online_features(&view.name, &miss_keys, &all_features)
+                .await?;
+            let is_subset = requested.len() != all_features.len();
+
+            for (pos, mut row) in miss_positions.into_iter().zip(fetched) {
+                if let Some(ts) = row.event_ts_ms {
+                    cache.put_if_newer(&view.name, &row.entity_key, ts, row.features.clone());
+                }
+                if is_subset {
+                    let mut projected = BTreeMap::new();
+                    for name in &requested {
+                        projected.insert(name.clone(), row.features.get(name).copied().flatten());
+                    }
+                    row.features = projected;
+                }
+                results[pos] = Some(row);
+            }
+        }
+
+        results.into_iter().flatten().collect()
+    } else {
+        state
+            .online
+            .get_online_features(&view.name, &req.entity_keys, &requested)
+            .await?
+    };
 
     Ok(Json(OnlineFeaturesResponse {
         feature_view: view.name.clone(),

@@ -43,6 +43,29 @@ Reproducible head-to-head benchmark comparing **Isogi** (v0.1, Rust) against **F
 - **Why multi-key Feast falls off sharply:** At 10 and 100 keys/request, Python per-entity protobuf decoding + request serialization dominates CPU inside Feast's HTTP workers.
 - **What this does *not* measure yet:** Remote network Postgres RTT, TLS, authentication, horizontal scaling, or Feast gRPC serving (`--type grpc`).
 
+## Local 3-Way Results (incl. Optional `--read-cache`, M5 Pro, 100k entities)
+
+| Metric | Isogi (PG-only) | Isogi (`--read-cache`) | Feast 0.69.0 (`4`w) |
+|---|---:|---:|---:|
+| Deploy artifact | **15.3 MB** | **15.3 MB** | 523.9 MB (venv) |
+| Cold startup | **61.1 ms** | **55.9 ms** | 1,546.4 ms |
+| Idle / loaded RSS | **33.5 / 179.0 MB** | **33.6 / 244.9 MB** | 361.2 / 513.6 MB |
+| Write throughput | **56,771 raw ev/s** | **56,129 raw ev/s** | 23,570 pre-agg rows/s |
+
+| Keys / req | Conc | Isogi PG QPS (p50 / p99) | Isogi `--read-cache` QPS (p50 / p99) | Feast QPS (p50 / p99) |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 11,165 (0.08 / 0.23 ms) | **26,043** (0.03 / 0.08 ms) | 1,641 (0.52 / 1.95 ms) |
+| 1 | 16 | 33,489 (0.44 / 0.57 ms) | **193,193** (0.08 / 0.14 ms) | 8,236 (1.75 / 5.13 ms) |
+| 1 | 64 | 34,598 (1.79 / 2.10 ms) | **184,605** (0.31 / 0.56 ms) | 6,610 (8.20 / 26.80 ms) |
+| 10 | 1 | 8,378 (0.12 / 0.14 ms) | **36,277** (0.03 / 0.04 ms) | 616 (1.44 / 3.79 ms) |
+| 10 | 16 | 31,582 (0.50 / 0.64 ms) | **166,829** (0.09 / 0.16 ms) | 1,660 (8.76 / 21.07 ms) |
+| 10 | 64 | 31,153 (2.02 / 2.23 ms) | **172,599** (0.32 / 0.60 ms) | 1,894 (30.23 / 80.53 ms) |
+| 100 | 1 | 2,043 (0.49 / 0.53 ms) | **17,820** (0.06 / 0.07 ms) | 108 (9.07 / 12.99 ms) |
+| 100 | 16 | 18,479 (0.83 / 1.18 ms) | **103,946** (0.14 / 0.26 ms) | 248 (60.41 / 115.39 ms) |
+| 100 | 64 | 21,635 (2.74 / 3.52 ms) | **117,172** (0.43 / 0.68 ms) | 259 (230.53 / 446.12 ms) |
+
+*(Note: `--read-cache` is opt-in for single-node deployments; it caches only positive hits, writes through after Postgres `COMMIT`, rejects stale `event_ts_ms` overwrites, and keeps Postgres as the durable source of truth.)*
+
 ## Public Linux CI Results (`ubuntu-latest`, 4 vCPU `x86_64`, 100k entities)
 
 Verified on GitHub Actions run [`50664758055`](https://github.com/isogi-dev/isogi/actions/runs/50664758055) (commit `19b0719`, Postgres 16 Docker service container, Feast tuned `--workers 4 --no-access-log --max-requests 0 --gc-freeze`):
