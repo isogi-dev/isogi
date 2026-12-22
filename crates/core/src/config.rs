@@ -9,8 +9,42 @@ use crate::error::{FsError, FsResult};
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FeatureConfig {
     pub project: String,
+    #[serde(default)]
+    pub offline_store: Option<OfflineStoreConfig>,
     pub entities: Vec<EntityConfig>,
     pub feature_views: Vec<FeatureViewConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum OfflineStoreConfig {
+    DuckDb {
+        #[serde(default = "default_duckdb_path")]
+        path: String,
+    },
+    ClickHouse {
+        url: String,
+        #[serde(default = "default_clickhouse_db")]
+        database: String,
+        #[serde(default = "default_clickhouse_table")]
+        table: String,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+}
+
+fn default_duckdb_path() -> String {
+    "data/offline.duckdb".to_string()
+}
+
+fn default_clickhouse_db() -> String {
+    "default".to_string()
+}
+
+fn default_clickhouse_table() -> String {
+    "offline_feature_history".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -178,6 +212,32 @@ impl FeatureConfig {
             }
         }
 
+        if let Some(store) = &self.offline_store {
+            match store {
+                OfflineStoreConfig::DuckDb { path } => {
+                    if path.trim().is_empty() {
+                        return Err(FsError::Validation(
+                            "offline_store duckdb path must not be empty".into(),
+                        ));
+                    }
+                }
+                OfflineStoreConfig::ClickHouse {
+                    url,
+                    database,
+                    table,
+                    ..
+                } => {
+                    if url.trim().is_empty() {
+                        return Err(FsError::Validation(
+                            "offline_store clickhouse url must not be empty".into(),
+                        ));
+                    }
+                    validate_sql_ident(database, "clickhouse database")?;
+                    validate_sql_ident(table, "clickhouse table")?;
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -215,6 +275,16 @@ impl FeatureViewConfig {
             }
         }
     }
+}
+
+pub fn validate_sql_ident(input: &str, label: &str) -> FsResult<()> {
+    let valid = !input.is_empty() && input.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        return Err(FsError::Validation(format!(
+            "invalid {label} '{input}' (expected ASCII letters, digits, or '_')"
+        )));
+    }
+    Ok(())
 }
 
 pub fn parse_duration_ms(input: &str) -> FsResult<i64> {

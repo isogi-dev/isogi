@@ -15,13 +15,19 @@ isogi — fast, single-binary streaming feature store in Rust
 
 USAGE:
   isogi apply --config <features.yaml> --database-url <url>
-  isogi serve --config <features.yaml> --database-url <url> [--duckdb-path <path>] [--bind <addr>] [--read-cache] [--read-cache-max-entries <n>]
-  isogi materialize --duckdb-path <path> --output <file.parquet> [--feature-view <name>]
+  isogi serve --config <features.yaml> --database-url <url> [--offline-store duckdb|clickhouse] [--duckdb-path <path>] [--clickhouse-url <url>] [--bind <addr>] [--read-cache] [--read-cache-max-entries <n>]
+  isogi materialize [--offline-store duckdb|clickhouse] [--duckdb-path <path>] [--clickhouse-url <url>] --output <file.parquet> [--feature-view <name>]
 
 ENV DEFAULTS:
   FEATURES_CONFIG        default: features.yaml
   DATABASE_URL           required for apply/serve if --database-url is omitted
+  OFFLINE_STORE          duckdb (default) or clickhouse
   DUCKDB_PATH            default: data/offline.duckdb
+  CLICKHOUSE_URL         e.g. http://localhost:8123 (required when offline-store=clickhouse)
+  CLICKHOUSE_DB          default: default
+  CLICKHOUSE_TABLE       default: offline_feature_history
+  CLICKHOUSE_USER        optional ClickHouse username
+  CLICKHOUSE_PASSWORD    optional ClickHouse password
   BIND_ADDR              default: 127.0.0.1:8080
   READ_CACHE             set to 1/true to enable optional in-memory read-through cache
   READ_CACHE_MAX_ENTRIES default: 250000
@@ -65,6 +71,67 @@ fn duckdb_path_arg(args: &[String]) -> FsResult<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+fn open_offline_store(
+    args: &[String],
+    config: Option<&FeatureConfig>,
+) -> FsResult<(OfflineStore, String)> {
+    let explicit_kind =
+        take_flag(args, "--offline-store")?.or_else(|| env::var("OFFLINE_STORE").ok());
+    let explicit_ch_url =
+        take_flag(args, "--clickhouse-url")?.or_else(|| env::var("CLICKHOUSE_URL").ok());
+    let explicit_duckdb_path =
+        take_flag(args, "--duckdb-path")?.or_else(|| env::var("DUCKDB_PATH").ok());
+
+    if explicit_kind.as_deref() == Some("clickhouse") || explicit_ch_url.is_some() {
+        let url = explicit_ch_url.ok_or_else(|| {
+            FsError::Config("ClickHouse URL required via --clickhouse-url or CLICKHOUSE_URL".into())
+        })?;
+        let db = take_flag(args, "--clickhouse-db")?
+            .or_else(|| env::var("CLICKHOUSE_DB").ok())
+            .unwrap_or_else(|| "default".to_string());
+        let table = take_flag(args, "--clickhouse-table")?
+            .or_else(|| env::var("CLICKHOUSE_TABLE").ok())
+            .unwrap_or_else(|| "offline_feature_history".to_string());
+        let user =
+            take_flag(args, "--clickhouse-user")?.or_else(|| env::var("CLICKHOUSE_USER").ok());
+        let password = take_flag(args, "--clickhouse-password")?
+            .or_else(|| env::var("CLICKHOUSE_PASSWORD").ok());
+        let label = format!("{url}/{db}.{table}");
+        return Ok((
+            OfflineStore::open_clickhouse(&url, &db, &table, user, password)?,
+            label,
+        ));
+    }
+
+    if let Some(kind) = explicit_kind.as_deref()
+        && kind != "duckdb"
+    {
+        return Err(FsError::Config(format!(
+            "unsupported --offline-store '{kind}' (expected 'duckdb' or 'clickhouse')"
+        )));
+    }
+
+    if explicit_duckdb_path.is_none()
+        && let Some(cfg) = config
+        && let Some(offline_cfg) = &cfg.offline_store
+    {
+        let label = match offline_cfg {
+            isogi_core::OfflineStoreConfig::DuckDb { path } => path.clone(),
+            isogi_core::OfflineStoreConfig::ClickHouse {
+                url,
+                database,
+                table,
+                ..
+            } => format!("{url}/{database}.{table}"),
+        };
+        return Ok((OfflineStore::from_config(offline_cfg)?, label));
+    }
+
+    let path = duckdb_path_arg(args)?;
+    let label = path.display().to_string();
+    Ok((OfflineStore::open(&path)?, label))
+}
+
 async fn run() -> FsResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -95,7 +162,6 @@ async fn run() -> FsResult<()> {
         "serve" => {
             let cfg_path = config_path_arg(rest)?;
             let db_url = database_url_arg(rest)?;
-            let duckdb_path = duckdb_path_arg(rest)?;
             let bind_addr = take_flag(rest, "--bind")?
                 .or_else(|| env::var("BIND_ADDR").ok())
                 .unwrap_or_else(|| "127.0.0.1:8080".to_string());
@@ -122,24 +188,27 @@ async fn run() -> FsResult<()> {
                 None
             };
             let config = FeatureConfig::from_path(&cfg_path)?;
+            let (offline, offline_label) = open_offline_store(rest, Some(&config))?;
+            println!(
+                "offline store: {} ({offline_label})",
+                offline.backend_name()
+            );
             let state =
-                AppState::init_with_cache(config, &db_url, Some(&duckdb_path), read_cache_cap)
-                    .await?;
+                AppState::init_with_stores(config, &db_url, offline, read_cache_cap).await?;
             serve(state, &bind_addr).await
         }
         "materialize" => {
-            let duckdb_path = duckdb_path_arg(rest)?;
             let output = take_flag(rest, "--output")?
                 .map(PathBuf::from)
                 .ok_or_else(|| {
                     FsError::Config("missing required --output <file.parquet>".into())
                 })?;
             let feature_view = take_flag(rest, "--feature-view")?;
-            let offline = OfflineStore::open(&duckdb_path)?;
+            let (offline, offline_label) = open_offline_store(rest, None)?;
             let exported = offline.export_parquet(&output, feature_view.as_deref())?;
             println!(
-                "exported {exported} rows from {} to {}",
-                duckdb_path.display(),
+                "exported {exported} rows from {offline_label} ({}) to {}",
+                offline.backend_name(),
                 output.display()
             );
             Ok(())

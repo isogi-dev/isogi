@@ -3,7 +3,8 @@ pub mod error;
 pub mod types;
 
 pub use config::{
-    AggregationKind, EntityConfig, FeatureConfig, FeatureSpec, FeatureViewConfig, parse_duration_ms,
+    AggregationKind, EntityConfig, FeatureConfig, FeatureSpec, FeatureViewConfig,
+    OfflineStoreConfig, parse_duration_ms, validate_sql_ident,
 };
 pub use error::{FsError, FsResult};
 pub use types::{

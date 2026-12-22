@@ -35,7 +35,7 @@ Built for teams that need sliding-window velocity features (like fraud/risk coun
 - `crates/core`: Shared types, `features.yaml` parser, validation, duration parsing, RFC3339/epoch-ms timestamps, error types.
 - `crates/engine`: Tiled sliding-window state machine (`SUM`, `COUNT`, `AVG`), eviction, out-of-order late-event folding, and serializable checkpoints.
 - `crates/store-online`: Postgres schema migrations, batched `UNNEST` upserts (`online_features` + `engine_tile_state`), registry persistence, and point lookups.
-- `crates/store-offline`: DuckDB Arrow `RecordBatch` appender, `ASOF LEFT JOIN` point-in-time retrieval, and Parquet export.
+- `crates/store-offline`: Pluggable `OfflineStore` supporting embedded **DuckDB** (default, Arrow `RecordBatch` appender + `ASOF LEFT JOIN` + Parquet export) and **ClickHouse** over HTTP (`ReplacingMergeTree` + native `ASOF LEFT JOIN` + `FORMAT Parquet`).
 - `crates/server`: Axum HTTP server wiring `/health`, `/v1/ingest`, `/v1/features/online`, and `/v1/features/offline`.
 - `crates/cli`: Single `isogi` binary with `apply`, `serve`, and `materialize` commands.
 
@@ -108,6 +108,30 @@ cargo run --bin isogi -- materialize \
   --output data/user_transactions_1h.parquet \
   --feature-view user_transactions_1h
 ```
+
+### Optional: Use ClickHouse as the offline store
+
+DuckDB is the default zero-dependency offline store. To use ClickHouse instead, pass flags (or configure `offline_store` in `features.yaml`):
+
+```bash
+cargo run --bin isogi -- serve \
+  --config features.yaml \
+  --database-url "$DATABASE_URL" \
+  --offline-store clickhouse \
+  --clickhouse-url http://localhost:8123 \
+  --clickhouse-db isogi \
+  --clickhouse-table offline_feature_history
+```
+
+```yaml
+offline_store:
+  type: clickhouse
+  url: http://localhost:8123
+  database: isogi
+  table: offline_feature_history
+```
+
+ClickHouse uses `ReplacingMergeTree` (deduplicated by `outbox_id`) and native `ASOF LEFT JOIN` (`join_use_nulls = 1`). `isogi materialize` also works with ClickHouse by streaming `FORMAT Parquet` directly to disk.
 
 ## Testing
 

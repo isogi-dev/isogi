@@ -54,15 +54,26 @@ impl AppState {
         duckdb_path: Option<&Path>,
         read_cache_max_entries: Option<usize>,
     ) -> FsResult<Self> {
+        let offline = match duckdb_path {
+            Some(path) => OfflineStore::open(path)?,
+            None => match &config.offline_store {
+                Some(offline_cfg) => OfflineStore::from_config(offline_cfg)?,
+                None => OfflineStore::open_in_memory()?,
+            },
+        };
+        Self::init_with_stores(config, database_url, offline, read_cache_max_entries).await
+    }
+
+    pub async fn init_with_stores(
+        config: FeatureConfig,
+        database_url: &str,
+        offline: OfflineStore,
+        read_cache_max_entries: Option<usize>,
+    ) -> FsResult<Self> {
         config.validate()?;
 
         let online = OnlineStore::connect(database_url).await?;
         online.migrate().await?;
-
-        let offline = match duckdb_path {
-            Some(path) => OfflineStore::open(path)?,
-            None => OfflineStore::open_in_memory()?,
-        };
 
         let mut engine = StreamingEngine::new(&config)?;
         for view in &config.feature_views {
@@ -203,6 +214,7 @@ async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, ApiE
         "status": "ok",
         "project": state.config.project,
         "feature_views": views,
+        "offline_store": state.offline.backend_name(),
         "offline_outbox_pending": pending,
         "read_cache": cache_json,
     })))
