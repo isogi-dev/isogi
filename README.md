@@ -32,12 +32,12 @@ Built for teams that need sliding-window velocity features (like fraud/risk coun
 
 ## Cargo Workspace Layout
 
-- `crates/core`: Shared types, `features.yaml` parser, validation, duration parsing, RFC3339/epoch-ms timestamps, error types.
-- `crates/engine`: Tiled sliding-window state machine (`SUM`, `COUNT`, `AVG`), eviction, out-of-order late-event folding, and serializable checkpoints.
-- `crates/store-online`: Postgres schema migrations, batched `UNNEST` upserts (`online_features` + `engine_tile_state`), registry persistence, and point lookups.
-- `crates/store-offline`: Pluggable `OfflineStore` supporting embedded **DuckDB** (default, Arrow `RecordBatch` appender + `ASOF LEFT JOIN` + Parquet export) and **ClickHouse** over HTTP (`ReplacingMergeTree` + native `ASOF LEFT JOIN` + `FORMAT Parquet`).
-- `crates/server`: Axum HTTP server wiring `/health`, `/v1/ingest`, `/v1/features/online`, and `/v1/features/offline`.
-- `crates/cli`: Single `isogi` binary with `apply`, `serve`, and `materialize` commands.
+- `crates/core`: Shared types, `features.yaml` parser, validation (including `where` filters), duration parsing, RFC3339/epoch-ms timestamps, error types.
+- `crates/engine`: Tiled sliding-window state machine (`SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `approx_distinct` HyperLogLog), `where` filter predicates, eviction, out-of-order late-event folding, and serializable checkpoints.
+- `crates/store-online`: Postgres schema migrations, batched `UNNEST` upserts (`online_features`, `engine_tile_state`, `offline_outbox`, `ingest_dedup`), registry persistence, and point lookups.
+- `crates/store-offline`: Pluggable `OfflineStore` supporting embedded **DuckDB** (default, Arrow `RecordBatch` appender + `ASOF LEFT JOIN` + Parquet export + batch `join`) and **ClickHouse** over HTTP (`ReplacingMergeTree` + native `ASOF LEFT JOIN` + `FORMAT Parquet`).
+- `crates/server`: Axum HTTP server wiring `/health`, `/metrics` (Prometheus), `/v1/ingest` (with optional `event_id` deduplication), `/v1/features/online`, and `/v1/features/offline`.
+- `crates/cli`: Single `isogi` binary with `apply`, `serve`, `materialize`, and `join` commands (with structured `tracing` logs, optional `LOG_FORMAT=json`).
 
 ## Quickstart
 
@@ -100,14 +100,31 @@ curl -s -X POST http://127.0.0.1:8080/v1/features/offline \
   }'
 ```
 
-### 6. Materialize offline history to Parquet
+### 6. Materialize offline history to Parquet & build training datasets
 
 ```bash
 cargo run --bin isogi -- materialize \
   --duckdb-path data/offline.duckdb \
   --output data/user_transactions_1h.parquet \
   --feature-view user_transactions_1h
+
+cargo run --bin isogi -- join \
+  --input data/labels.parquet \
+  --output data/train.parquet \
+  --feature-view user_transactions_1h \
+  --config features.yaml \
+  --timestamp-col label_ts \
+  --duckdb-path data/offline.duckdb
 ```
+
+Both `--input` and `--output` accept `.parquet` or `.csv` and preserve all original label columns with leak-free point-in-time `ASOF LEFT JOIN` semantics. Works with both DuckDB and ClickHouse (`--offline-store clickhouse`).
+
+### Fraud / Risk Features, Idempotent Ingest & Observability
+
+- **Aggregations:** `sum`, `count`, `avg`, `min`, `max`, and `approx_distinct` (sparse HyperLogLog sketch, checkpoint-safe across restarts).
+- **Filtered windows (`where`):** Scalar equality (`status: "declined"`) or operator maps (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`) evaluated over `event.values` and `event.attributes`.
+- **Idempotent ingestion (`event_id`):** Pass optional `event_id` on `IngestEvent` objects to deduplicate both within a batch and across retries atomically via Postgres `ingest_dedup` (zero overhead when omitted).
+- **Metrics & logging:** Scrape Prometheus exposition metrics at `GET /metrics` (request counters, dedup/late-drop counters, outbox lag/drains, cache stats, and latency histograms). Control structured `tracing` logs with `RUST_LOG` and `LOG_FORMAT=json`.
 
 ### Optional: Use ClickHouse as the offline store
 
@@ -176,9 +193,9 @@ Also verified on public **GitHub Actions `ubuntu-latest` (`4 vCPU x86_64`)** —
 
 ## Known v0.1 Scope & Next Milestones
 
-- **Dual-write durability:** `POST /v1/ingest` commits `online_features`, `engine_tile_state`, and `offline_outbox` atomically in one Postgres transaction (with in-memory engine rollback on commit failure). A background drainer flushes outbox batches into DuckDB idempotently by `outbox_id` and reports lag via `offline_outbox_pending` on `/health`.
-- **Observability & sources:** Structured `tracing` logs, Prometheus `/metrics`, richer aggregations (`min`, `max`), and pluggable Kafka/Redpanda sources alongside HTTP ingest.
-- **Scale:** Single-node in-memory engine today; sharding/horizontal scale and remote-network/gRPC benchmarks are future milestones.
+- **Dual-write durability:** `POST /v1/ingest` commits `online_features`, `engine_tile_state`, `offline_outbox`, and `ingest_dedup` (when `event_id` is present) atomically in one Postgres transaction (with in-memory engine rollback on commit failure). A background drainer flushes outbox batches into DuckDB/ClickHouse idempotently by `outbox_id` and reports lag via `offline_outbox_pending` on `/health` and `/metrics`.
+- **Connectors:** Kafka Connect Sink plugin and Redpanda Connect YAML pipeline live in [`isogi-dev/isogi-kafka-connect`](https://github.com/isogi-dev/isogi-kafka-connect) with daily E2E CI.
+- **Scale:** Single-node in-memory engine today; sharding/horizontal scale and `ingest_dedup` TTL compaction are future milestones.
 
 ## Contributing & License
 

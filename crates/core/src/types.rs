@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::DateTime;
 use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IngestRequest {
@@ -11,17 +12,24 @@ pub struct IngestRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IngestEvent {
     #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
     pub feature_view: Option<String>,
     pub entity_key: String,
     #[serde(deserialize_with = "deserialize_timestamp_ms")]
     pub timestamp: i64,
+    #[serde(default)]
     pub values: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IngestResponse {
     pub accepted: usize,
     pub dropped_late: usize,
+    #[serde(default)]
+    pub deduped: usize,
     pub updated_entities: usize,
     pub offline_rows_queued: usize,
 }

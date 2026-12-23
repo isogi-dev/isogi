@@ -327,6 +327,156 @@ feature_views:
     sqlx_cleanup_view(&db_url, view_name).await;
 }
 
+#[tokio::test]
+async fn dedup_fraud_aggs_and_prometheus_metrics() {
+    let _guard = TEST_LOCK.lock().await;
+    let db_url = test_database_url();
+    let view_name = "fraud_dedup_metrics_1h";
+    let cfg = FeatureConfig::from_yaml_str(&format!(
+        r#"
+project: fraud_test
+entities:
+  - name: user_id
+    value_type: string
+feature_views:
+  - name: {view_name}
+    entity: user_id
+    tile_size: 1m
+    features:
+      - name: txn_count_1h
+        aggregation: count
+        field: amount
+        window: 1h
+      - name: txn_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+      - name: txn_max_1h
+        aggregation: max
+        field: amount
+        window: 1h
+      - name: high_value_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+        where:
+          amount: {{ gte: 100.0 }}
+          status: "declined"
+      - name: distinct_merchants_1h
+        aggregation: approx_distinct
+        field: merchant_id
+        window: 1h
+"#
+    ))
+    .expect("valid fraud config");
+    sqlx_cleanup_view(&db_url, view_name).await;
+
+    let state = AppState::init(cfg, &db_url, None)
+        .await
+        .expect("init AppState");
+    let baseline_pending = state
+        .online
+        .pending_outbox_count()
+        .await
+        .expect("count baseline outbox");
+    let app = build_router(state);
+
+    // First batch includes a duplicate event_id within the same request.
+    let batch1 = json!({
+        "events": [
+            { "event_id": "e1", "entity_key": "alice", "timestamp": "2026-12-23T10:00:00Z", "values": { "amount": 50.0 }, "attributes": { "merchant_id": "m1", "status": "approved" } },
+            { "event_id": "e1", "entity_key": "alice", "timestamp": "2026-12-23T10:00:00Z", "values": { "amount": 50.0 }, "attributes": { "merchant_id": "m1", "status": "approved" } },
+            { "event_id": "e2", "entity_key": "alice", "timestamp": "2026-12-23T10:05:00Z", "values": { "amount": 200.0 }, "attributes": { "merchant_id": "m2", "status": "declined" } }
+        ]
+    });
+    let (status, body) = send_json(app.clone(), "POST", "/v1/ingest", Some(batch1)).await;
+    assert_eq!(status, StatusCode::OK, "batch1 failed: {body}");
+    let r1: IngestResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(r1.accepted, 2);
+    assert_eq!(r1.deduped, 1);
+
+    // Retry of e2 + new e3: e2 must be skipped via durable Postgres ingest_dedup.
+    let batch2 = json!({
+        "events": [
+            { "event_id": "e2", "entity_key": "alice", "timestamp": "2026-12-23T10:05:00Z", "values": { "amount": 200.0 }, "attributes": { "merchant_id": "m2", "status": "declined" } },
+            { "event_id": "e3", "entity_key": "alice", "timestamp": "2026-12-23T10:10:00Z", "values": { "amount": 300.0 }, "attributes": { "merchant_id": "m3", "status": "declined" } }
+        ]
+    });
+    let (status, body) = send_json(app.clone(), "POST", "/v1/ingest", Some(batch2)).await;
+    assert_eq!(status, StatusCode::OK, "batch2 failed: {body}");
+    let r2: IngestResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(r2.accepted, 1);
+    assert_eq!(r2.deduped, 1);
+
+    // All-duplicate batch must return cleanly with zero updates.
+    let dup_only = json!({
+        "events": [
+            { "event_id": "e1", "entity_key": "alice", "timestamp": "2026-12-23T10:00:00Z", "values": { "amount": 50.0 } }
+        ]
+    });
+    let (status, body) = send_json(app.clone(), "POST", "/v1/ingest", Some(dup_only)).await;
+    assert_eq!(status, StatusCode::OK);
+    let r3: IngestResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(r3.accepted, 0);
+    assert_eq!(r3.deduped, 1);
+
+    // Verify online values have no double-counting.
+    let (status, body) = send_json(
+        app.clone(),
+        "POST",
+        "/v1/features/online",
+        Some(json!({ "feature_view": view_name, "entity_keys": ["alice"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let online: OnlineFeaturesResponse = serde_json::from_value(body).unwrap();
+    let f = &online.results[0].features;
+    assert_eq!(f.get("txn_count_1h"), Some(&Some(3.0)));
+    assert_eq!(f.get("txn_sum_1h"), Some(&Some(550.0)));
+    assert_eq!(f.get("txn_max_1h"), Some(&Some(300.0)));
+    assert_eq!(f.get("high_value_sum_1h"), Some(&Some(500.0)));
+    assert_eq!(f.get("distinct_merchants_1h"), Some(&Some(3.0)));
+
+    // Verify Prometheus /metrics exposition.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/plain"));
+    let text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(text.contains("isogi_ingest_events_accepted_total 3"));
+    assert!(text.contains("isogi_ingest_events_deduped_total 3"));
+    assert!(text.contains("isogi_online_requests_total 1"));
+    assert!(
+        text.contains(&format!(
+            "isogi_offline_outbox_pending {}",
+            baseline_pending + 3
+        )),
+        "expected isogi_offline_outbox_pending {}, got:\n{text}",
+        baseline_pending + 3
+    );
+    assert!(text.contains("isogi_ingest_duration_seconds_bucket{le=\"+Inf\"} 3"));
+
+    sqlx_cleanup_view(&db_url, view_name).await;
+}
+
 async fn sqlx_cleanup(db_url: &str) {
     sqlx_cleanup_view(db_url, "user_transactions_1h").await;
 }
@@ -351,6 +501,11 @@ async fn sqlx_cleanup_view(db_url: &str, view_name: &str) {
         .await
         .unwrap();
     sqlx::query("DELETE FROM offline_outbox WHERE feature_view = $1")
+        .bind(view_name)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM ingest_dedup WHERE feature_view = $1")
         .bind(view_name)
         .execute(pool)
         .await

@@ -134,11 +134,13 @@ fn bench_engine_only(
             let mut values = BTreeMap::new();
             values.insert("amount".to_string(), (idx % 500) as f64 + 1.0);
             events.push(IngestEvent {
+                event_id: None,
                 feature_view: Some(BENCH_VIEW.to_string()),
                 entity_key: format!("user_{}", idx % num_entities),
                 // Spread across 10 minutes so each entity builds multiple 1m tiles.
                 timestamp: BASE_TS_MS + ((idx % 600) as i64) * 1_000,
                 values,
+                attributes: BTreeMap::new(),
             });
         }
         let t0 = Instant::now();

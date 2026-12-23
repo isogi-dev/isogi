@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{FsError, FsResult};
 
@@ -74,14 +75,47 @@ pub struct FeatureSpec {
     #[serde(default = "default_field")]
     pub field: String,
     pub window: String,
+    #[serde(default, rename = "where")]
+    pub filter: Option<BTreeMap<String, FilterCondition>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum AggregationKind {
     Sum,
     Count,
     Avg,
+    Min,
+    Max,
+    ApproxDistinct,
+}
+
+/// Filter condition for a `where:` clause on a feature spec.
+/// Supports either scalar equality (`status: "declined"`) or operator maps (`amount: { gte: 100 }`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum FilterCondition {
+    Ops(FilterOps),
+    Eq(Value),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterOps {
+    #[serde(default)]
+    pub eq: Option<Value>,
+    #[serde(default)]
+    pub neq: Option<Value>,
+    #[serde(default)]
+    pub gt: Option<f64>,
+    #[serde(default)]
+    pub gte: Option<f64>,
+    #[serde(default)]
+    pub lt: Option<f64>,
+    #[serde(default)]
+    pub lte: Option<f64>,
+    #[serde(default, rename = "in")]
+    pub in_list: Option<Vec<Value>>,
 }
 
 fn default_entity_type() -> String {
@@ -208,6 +242,54 @@ impl FeatureConfig {
                         "feature '{}' window ({}) must be a multiple of tile_size ({})",
                         feature.name, feature.window, view.tile_size
                     )));
+                }
+                if let Some(filters) = &feature.filter {
+                    for (filter_field, cond) in filters {
+                        if filter_field.trim().is_empty() {
+                            return Err(FsError::Validation(format!(
+                                "feature '{}' in '{}' has a filter with an empty field name",
+                                feature.name, view.name
+                            )));
+                        }
+                        if let FilterCondition::Ops(ops) = cond {
+                            let has_any = ops.eq.is_some()
+                                || ops.neq.is_some()
+                                || ops.gt.is_some()
+                                || ops.gte.is_some()
+                                || ops.lt.is_some()
+                                || ops.lte.is_some()
+                                || ops.in_list.is_some();
+                            if !has_any {
+                                return Err(FsError::Validation(format!(
+                                    "feature '{}' filter on '{}' must specify at least one operator",
+                                    feature.name, filter_field
+                                )));
+                            }
+                            for (op_name, num) in [
+                                ("gt", ops.gt),
+                                ("gte", ops.gte),
+                                ("lt", ops.lt),
+                                ("lte", ops.lte),
+                            ] {
+                                if let Some(n) = num
+                                    && !n.is_finite()
+                                {
+                                    return Err(FsError::Validation(format!(
+                                        "feature '{}' filter '{filter_field}.{op_name}' must be finite",
+                                        feature.name
+                                    )));
+                                }
+                            }
+                            if let Some(list) = &ops.in_list
+                                && list.is_empty()
+                            {
+                                return Err(FsError::Validation(format!(
+                                    "feature '{}' filter '{filter_field}.in' must not be empty",
+                                    feature.name
+                                )));
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -10,3 +10,5 @@ isogi-server = { path = "../server" }
 isogi-store-offline = { path = "../store-offline" }
 isogi-store-online = { path = "../store-online" }
 tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

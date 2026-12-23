@@ -105,6 +105,21 @@ impl OnlineStore {
         .await
         .map_err(|err| FsError::Internal(format!("failed to create offline_outbox: {err}")))?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS ingest_dedup (
+                feature_view TEXT NOT NULL,
+                event_id     TEXT NOT NULL,
+                event_ts_ms  BIGINT NOT NULL,
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (feature_view, event_id)
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|err| FsError::Internal(format!("failed to create ingest_dedup: {err}")))?;
+
         Ok(())
     }
 
@@ -126,13 +141,61 @@ impl OnlineStore {
         Ok(())
     }
 
+    /// Returns the subset of `(feature_view, event_id)` keys that already exist in `ingest_dedup`.
+    pub async fn existing_event_ids(
+        &self,
+        keys: &[(String, String)],
+    ) -> FsResult<std::collections::HashSet<(String, String)>> {
+        let mut seen = std::collections::HashSet::new();
+        if keys.is_empty() {
+            return Ok(seen);
+        }
+        let views: Vec<&str> = keys.iter().map(|(v, _)| v.as_str()).collect();
+        let ids: Vec<&str> = keys.iter().map(|(_, id)| id.as_str()).collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT d.feature_view, d.event_id
+            FROM ingest_dedup d
+            INNER JOIN UNNEST($1::text[], $2::text[]) AS t(fv, eid)
+              ON d.feature_view = t.fv AND d.event_id = t.eid
+            "#,
+        )
+        .bind(&views)
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| FsError::Internal(format!("postgres dedup lookup failed: {err}")))?;
+
+        for row in rows {
+            let fv: String = row.get("feature_view");
+            let eid: String = row.get("event_id");
+            seen.insert((fv, eid));
+        }
+        Ok(seen)
+    }
+
     pub async fn commit_ingest_batch(
         &self,
         updates: &[FeatureUpdate],
         checkpoints: &[EntityCheckpoint],
         offline_updates: &[FeatureUpdate],
     ) -> FsResult<usize> {
-        if updates.is_empty() && checkpoints.is_empty() && offline_updates.is_empty() {
+        self.commit_ingest_batch_with_dedup(updates, checkpoints, offline_updates, &[])
+            .await
+    }
+
+    pub async fn commit_ingest_batch_with_dedup(
+        &self,
+        updates: &[FeatureUpdate],
+        checkpoints: &[EntityCheckpoint],
+        offline_updates: &[FeatureUpdate],
+        dedup_keys: &[(String, String, i64)],
+    ) -> FsResult<usize> {
+        if updates.is_empty()
+            && checkpoints.is_empty()
+            && offline_updates.is_empty()
+            && dedup_keys.is_empty()
+        {
             return Ok(0);
         }
 
@@ -276,6 +339,27 @@ impl OnlineStore {
             .execute(&mut *tx)
             .await
             .map_err(|err| FsError::Internal(format!("postgres outbox insert failed: {err}")))?;
+        }
+
+        if !dedup_keys.is_empty() {
+            let views: Vec<&str> = dedup_keys.iter().map(|(v, _, _)| v.as_str()).collect();
+            let ids: Vec<&str> = dedup_keys.iter().map(|(_, id, _)| id.as_str()).collect();
+            let ts_list: Vec<i64> = dedup_keys.iter().map(|(_, _, ts)| *ts).collect();
+
+            sqlx::query(
+                r#"
+                INSERT INTO ingest_dedup (feature_view, event_id, event_ts_ms)
+                SELECT fv, eid, ts
+                FROM UNNEST($1::text[], $2::text[], $3::bigint[]) AS t(fv, eid, ts)
+                ON CONFLICT (feature_view, event_id) DO NOTHING
+                "#,
+            )
+            .bind(&views)
+            .bind(&ids)
+            .bind(&ts_list)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| FsError::Internal(format!("postgres dedup insert failed: {err}")))?;
         }
 
         tx.commit()

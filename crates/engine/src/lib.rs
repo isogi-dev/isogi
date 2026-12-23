@@ -1,20 +1,66 @@
+pub mod hll;
+
 use std::collections::{BTreeMap, HashMap};
 
+use hll::HllSketch;
 use isogi_core::{
-    AggregationKind, FeatureConfig, FeatureUpdate, FeatureViewConfig, FsError, FsResult,
-    IngestEvent, parse_duration_ms,
+    AggregationKind, FeatureConfig, FeatureUpdate, FeatureViewConfig, FilterCondition, FilterOps,
+    FsError, FsResult, IngestEvent, parse_duration_ms,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FieldAgg {
     pub count: u64,
     pub sum: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+impl FieldAgg {
+    fn observe(&mut self, value: f64) {
+        self.count += 1;
+        self.sum += value;
+        self.min = Some(match self.min {
+            Some(cur) => cur.min(value),
+            None => value,
+        });
+        self.max = Some(match self.max {
+            Some(cur) => cur.max(value),
+            None => value,
+        });
+    }
+
+    fn merge_from(&mut self, other: &FieldAgg) {
+        self.count += other.count;
+        self.sum += other.sum;
+        if let Some(m) = other.min {
+            self.min = Some(match self.min {
+                Some(cur) => cur.min(m),
+                None => m,
+            });
+        }
+        if let Some(m) = other.max {
+            self.max = Some(match self.max {
+                Some(cur) => cur.max(m),
+                None => m,
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TileBucket {
     pub stats: BTreeMap<String, FieldAgg>,
+    /// Per-feature aggregates for features defining a `where` filter.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filtered_stats: BTreeMap<String, FieldAgg>,
+    /// Per-feature HyperLogLog sketches for `approx_distinct` aggregations.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hll_stats: BTreeMap<String, HllSketch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +75,7 @@ pub struct EntityCheckpoint {
 pub struct EngineBatchResult {
     pub accepted: usize,
     pub dropped_late: usize,
+    pub deduped: usize,
     pub online_updates: Vec<FeatureUpdate>,
     pub offline_updates: Vec<FeatureUpdate>,
     pub checkpoints: Vec<EntityCheckpoint>,
@@ -46,6 +93,7 @@ struct CompiledFeature {
     aggregation: AggregationKind,
     field: String,
     window_ms: i64,
+    filter: Option<BTreeMap<String, FilterCondition>>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +110,112 @@ struct FeatureViewState {
     entities: HashMap<String, EntityState>,
 }
 
+fn event_field_as_f64(event: &IngestEvent, field: &str) -> Option<f64> {
+    if let Some(&v) = event.values.get(field) {
+        return Some(v);
+    }
+    event.attributes.get(field).and_then(value_as_f64)
+}
+
+fn value_as_f64(val: &Value) -> Option<f64> {
+    val.as_f64()
+}
+
+fn json_eq(event_val: &Value, expected: &Value) -> bool {
+    if event_val == expected {
+        return true;
+    }
+    match (event_val.as_f64(), expected.as_f64()) {
+        (Some(a), Some(b)) => (a - b).abs() == 0.0,
+        _ => false,
+    }
+}
+
+fn event_value_matches_json(event: &IngestEvent, field: &str, expected: &Value) -> bool {
+    if let Some(attr) = event.attributes.get(field) {
+        return json_eq(attr, expected);
+    }
+    if let Some(&num) = event.values.get(field)
+        && let Some(exp_num) = expected.as_f64()
+    {
+        return (num - exp_num).abs() == 0.0;
+    }
+    false
+}
+
+fn event_matches_ops(event: &IngestEvent, field: &str, ops: &FilterOps) -> bool {
+    if let Some(eq_val) = &ops.eq
+        && !event_value_matches_json(event, field, eq_val)
+    {
+        return false;
+    }
+    if let Some(neq_val) = &ops.neq
+        && event_value_matches_json(event, field, neq_val)
+    {
+        return false;
+    }
+    if let Some(list) = &ops.in_list
+        && !list
+            .iter()
+            .any(|v| event_value_matches_json(event, field, v))
+    {
+        return false;
+    }
+    if ops.gt.is_some() || ops.gte.is_some() || ops.lt.is_some() || ops.lte.is_some() {
+        let Some(num) = event_field_as_f64(event, field) else {
+            return false;
+        };
+        if !num.is_finite() {
+            return false;
+        }
+        if let Some(gt) = ops.gt
+            && num <= gt
+        {
+            return false;
+        }
+        if let Some(gte) = ops.gte
+            && num < gte
+        {
+            return false;
+        }
+        if let Some(lt) = ops.lt
+            && num >= lt
+        {
+            return false;
+        }
+        if let Some(lte) = ops.lte
+            && num > lte
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn event_matches_filter(event: &IngestEvent, filter: &BTreeMap<String, FilterCondition>) -> bool {
+    filter.iter().all(|(field, cond)| match cond {
+        FilterCondition::Eq(expected) => event_value_matches_json(event, field, expected),
+        FilterCondition::Ops(ops) => event_matches_ops(event, field, ops),
+    })
+}
+
+fn event_field_as_distinct_key(event: &IngestEvent, field: &str) -> Option<String> {
+    if let Some(attr) = event.attributes.get(field) {
+        return match attr {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        };
+    }
+    event.values.get(field).map(|v| {
+        if v.fract() == 0.0 && v.is_finite() {
+            format!("{}", *v as i64)
+        } else {
+            format!("{v}")
+        }
+    })
+}
+
 impl FeatureViewState {
     fn new(config: FeatureViewConfig) -> FsResult<Self> {
         let tile_size_ms = config.tile_size_ms()?;
@@ -73,6 +227,7 @@ impl FeatureViewState {
                 aggregation: spec.aggregation,
                 field: spec.field.clone(),
                 window_ms: parse_duration_ms(&spec.window)?,
+                filter: spec.filter.clone(),
             });
         }
         Ok(Self {
@@ -108,26 +263,43 @@ impl FeatureViewState {
 
         for feat in features {
             let min_tile = as_of_tile - (feat.window_ms - tile_size_ms);
-            let mut total_count = 0u64;
-            let mut total_sum = 0.0f64;
 
+            if feat.aggregation == AggregationKind::ApproxDistinct {
+                let mut merged = HllSketch::default();
+                for (_tile_ts, bucket) in state.tiles.range(min_tile..=as_of_tile) {
+                    if let Some(sketch) = bucket.hll_stats.get(&feat.name) {
+                        merged.merge_from(sketch);
+                    }
+                }
+                out.insert(feat.name.clone(), Some(merged.estimate().round()));
+                continue;
+            }
+
+            let mut total = FieldAgg::default();
             for (_tile_ts, bucket) in state.tiles.range(min_tile..=as_of_tile) {
-                if let Some(agg) = bucket.stats.get(&feat.field) {
-                    total_count += agg.count;
-                    total_sum += agg.sum;
+                let agg_opt = if feat.filter.is_some() {
+                    bucket.filtered_stats.get(&feat.name)
+                } else {
+                    bucket.stats.get(&feat.field)
+                };
+                if let Some(agg) = agg_opt {
+                    total.merge_from(agg);
                 }
             }
 
             let value = match feat.aggregation {
-                AggregationKind::Count => Some(total_count as f64),
-                AggregationKind::Sum => Some(total_sum),
+                AggregationKind::Count => Some(total.count as f64),
+                AggregationKind::Sum => Some(total.sum),
                 AggregationKind::Avg => {
-                    if total_count == 0 {
+                    if total.count == 0 {
                         None
                     } else {
-                        Some(total_sum / total_count as f64)
+                        Some(total.sum / total.count as f64)
                     }
                 }
+                AggregationKind::Min => total.min,
+                AggregationKind::Max => total.max,
+                AggregationKind::ApproxDistinct => unreachable!(),
             };
             out.insert(feat.name.clone(), value);
         }
@@ -141,9 +313,17 @@ impl FeatureViewState {
                 "event entity_key must not be empty".into(),
             ));
         }
+        if let Some(eid) = &event.event_id
+            && eid.trim().is_empty()
+        {
+            return Err(FsError::Validation(
+                "event event_id must not be empty when provided".into(),
+            ));
+        }
 
         for feat in &self.features {
-            if let Some(&val) = event.values.get(&feat.field)
+            if feat.aggregation != AggregationKind::ApproxDistinct
+                && let Some(&val) = event.values.get(&feat.field)
                 && !val.is_finite()
             {
                 return Err(FsError::Validation(format!(
@@ -178,11 +358,42 @@ impl FeatureViewState {
         }
 
         let bucket = state.tiles.entry(event_tile).or_default();
+
+        // Maintain shared unfiltered numeric stats per field (backwards-compatible with checkpoints).
         for (field, &value) in &event.values {
             if value.is_finite() {
-                let agg = bucket.stats.entry(field.clone()).or_default();
-                agg.count += 1;
-                agg.sum += value;
+                bucket
+                    .stats
+                    .entry(field.clone())
+                    .or_default()
+                    .observe(value);
+            }
+        }
+
+        // Maintain per-feature filtered stats and HyperLogLog distinct sketches.
+        for feat in &self.features {
+            if let Some(filter) = &feat.filter
+                && !event_matches_filter(event, filter)
+            {
+                continue;
+            }
+            if feat.aggregation == AggregationKind::ApproxDistinct {
+                if let Some(key) = event_field_as_distinct_key(event, &feat.field) {
+                    bucket
+                        .hll_stats
+                        .entry(feat.name.clone())
+                        .or_default()
+                        .insert_str(&key);
+                }
+            } else if feat.filter.is_some()
+                && let Some(value) = event.values.get(&feat.field).copied()
+                && value.is_finite()
+            {
+                bucket
+                    .filtered_stats
+                    .entry(feat.name.clone())
+                    .or_default()
+                    .observe(value);
             }
         }
 
@@ -246,7 +457,7 @@ impl StreamingEngine {
         })
     }
 
-    fn resolve_view_name<'a>(&'a self, requested: Option<&'a str>) -> FsResult<&'a str> {
+    pub fn resolve_view_name<'a>(&'a self, requested: Option<&'a str>) -> FsResult<&'a str> {
         match requested {
             Some(name) if self.views.contains_key(name) => Ok(name),
             Some(name) => Err(FsError::NotFound(format!("unknown feature_view '{name}'"))),
@@ -301,7 +512,6 @@ impl StreamingEngine {
                     result.dropped_late += 1;
                 }
                 Err(err) => {
-                    // Revert any earlier events in this batch before returning the error.
                     let rollback = EngineRollback {
                         entries: saved_states
                             .into_iter()
@@ -361,6 +571,7 @@ impl StreamingEngine {
 mod tests {
     use super::*;
     use isogi_core::FeatureConfig;
+    use serde_json::json;
 
     fn sample_config() -> FeatureConfig {
         FeatureConfig::from_yaml_str(
@@ -385,6 +596,14 @@ feature_views:
         aggregation: avg
         field: amount
         window: 1h
+      - name: txn_min_1h
+        aggregation: min
+        field: amount
+        window: 1h
+      - name: txn_max_1h
+        aggregation: max
+        field: amount
+        window: 1h
 "#,
         )
         .unwrap()
@@ -394,37 +613,127 @@ feature_views:
         let mut values = BTreeMap::new();
         values.insert("amount".to_string(), amount);
         IngestEvent {
+            event_id: None,
             feature_view: Some("user_transactions_1h".to_string()),
             entity_key: entity_key.to_string(),
             timestamp: 1_700_000_000_000 + ts_min * 60_000,
             values,
+            attributes: BTreeMap::new(),
         }
     }
 
     #[test]
-    fn computes_sum_count_avg_and_evicts_old_tiles() {
+    fn computes_sum_count_avg_min_max_and_evicts_old_tiles() {
         let mut engine = StreamingEngine::new(&sample_config()).unwrap();
 
         let batch = vec![
             event("u1", 0, 10.0),
-            event("u1", 10, 20.0),
+            event("u1", 10, 50.0),
             event("u1", 59, 30.0),
         ];
         let res = engine.apply_batch(&batch).unwrap();
         assert_eq!(res.accepted, 3);
         assert_eq!(res.dropped_late, 0);
-        assert_eq!(res.online_updates.len(), 1);
         let u = &res.online_updates[0];
         assert_eq!(u.features["txn_count_1h"], Some(3.0));
-        assert_eq!(u.features["txn_sum_1h"], Some(60.0));
-        assert_eq!(u.features["txn_avg_1h"], Some(20.0));
+        assert_eq!(u.features["txn_sum_1h"], Some(90.0));
+        assert_eq!(u.features["txn_avg_1h"], Some(30.0));
+        assert_eq!(u.features["txn_min_1h"], Some(10.0));
+        assert_eq!(u.features["txn_max_1h"], Some(50.0));
 
-        // Minute 60 evicts minute 0 tile (60 one-minute tiles are [1..=60]).
+        // Minute 60 evicts minute 0 tile (amount 10.0).
         let res2 = engine.apply_batch(&[event("u1", 60, 40.0)]).unwrap();
         let u2 = &res2.online_updates[0];
         assert_eq!(u2.features["txn_count_1h"], Some(3.0));
-        assert_eq!(u2.features["txn_sum_1h"], Some(90.0));
-        assert_eq!(u2.features["txn_avg_1h"], Some(30.0));
+        assert_eq!(u2.features["txn_sum_1h"], Some(120.0));
+        assert_eq!(u2.features["txn_avg_1h"], Some(40.0));
+        assert_eq!(u2.features["txn_min_1h"], Some(30.0));
+        assert_eq!(u2.features["txn_max_1h"], Some(50.0));
+    }
+
+    #[test]
+    fn computes_filtered_aggs_and_approx_distinct_with_checkpoints() {
+        let cfg = FeatureConfig::from_yaml_str(
+            r#"
+project: fraud
+entities:
+  - name: user_id
+feature_views:
+  - name: user_fraud_1h
+    entity: user_id
+    tile_size: 1m
+    features:
+      - name: high_value_count_1h
+        aggregation: count
+        field: amount
+        window: 1h
+        where:
+          amount: { gte: 100.0 }
+      - name: declined_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+        where:
+          status: "declined"
+          country: { in: ["US", "GB"] }
+      - name: distinct_merchants_1h
+        aggregation: approx_distinct
+        field: merchant_id
+        window: 1h
+      - name: distinct_declined_merchants_1h
+        aggregation: approx_distinct
+        field: merchant_id
+        window: 1h
+        where:
+          status: { eq: "declined" }
+"#,
+        )
+        .unwrap();
+
+        let mk = |ts_min: i64, amount: f64, merchant: &str, status: &str, country: &str| {
+            let mut values = BTreeMap::new();
+            values.insert("amount".to_string(), amount);
+            let mut attributes = BTreeMap::new();
+            attributes.insert("merchant_id".to_string(), json!(merchant));
+            attributes.insert("status".to_string(), json!(status));
+            attributes.insert("country".to_string(), json!(country));
+            IngestEvent {
+                event_id: None,
+                feature_view: Some("user_fraud_1h".to_string()),
+                entity_key: "u1".to_string(),
+                timestamp: 1_700_000_000_000 + ts_min * 60_000,
+                values,
+                attributes,
+            }
+        };
+
+        let mut engine = StreamingEngine::new(&cfg).unwrap();
+        let res = engine
+            .apply_batch(&[
+                mk(0, 50.0, "m1", "approved", "US"),
+                mk(1, 200.0, "m2", "declined", "US"),
+                mk(2, 150.0, "m2", "declined", "DE"), // excluded from country IN [US, GB]
+                mk(3, 300.0, "m3", "declined", "GB"),
+            ])
+            .unwrap();
+        let u = &res.online_updates[0];
+        assert_eq!(u.features["high_value_count_1h"], Some(3.0));
+        assert_eq!(u.features["declined_sum_1h"], Some(500.0));
+        assert_eq!(u.features["distinct_merchants_1h"], Some(3.0));
+        assert_eq!(u.features["distinct_declined_merchants_1h"], Some(2.0));
+
+        // Checkpoint round-trip preserves filtered + HLL tile state across restarts.
+        let mut engine2 = StreamingEngine::new(&cfg).unwrap();
+        engine2.restore_checkpoints(res.checkpoints).unwrap();
+        let res2 = engine2
+            .apply_batch(&[mk(60, 120.0, "m4", "approved", "US")])
+            .unwrap();
+        let u2 = &res2.online_updates[0];
+        // Minute 0 (m1, approved, 50.0) was evicted at minute 60.
+        assert_eq!(u2.features["high_value_count_1h"], Some(4.0));
+        assert_eq!(u2.features["declined_sum_1h"], Some(500.0));
+        assert_eq!(u2.features["distinct_merchants_1h"], Some(3.0)); // m2, m3, m4
+        assert_eq!(u2.features["distinct_declined_merchants_1h"], Some(2.0)); // m2, m3
     }
 
     #[test]
@@ -432,13 +741,11 @@ feature_views:
         let mut engine = StreamingEngine::new(&sample_config()).unwrap();
         engine.apply_batch(&[event("u1", 100, 50.0)]).unwrap();
 
-        // Within window (100 - 30 = 70 >= 41)
         let res = engine.apply_batch(&[event("u1", 70, 25.0)]).unwrap();
         assert_eq!(res.accepted, 1);
         assert_eq!(res.dropped_late, 0);
         assert_eq!(res.online_updates[0].features["txn_sum_1h"], Some(75.0));
 
-        // Outside window (100 - 70 = 30 < 41)
         let res_old = engine.apply_batch(&[event("u1", 30, 999.0)]).unwrap();
         assert_eq!(res_old.accepted, 0);
         assert_eq!(res_old.dropped_late, 1);
@@ -470,7 +777,6 @@ feature_views:
             .unwrap();
         engine.rollback(rb);
 
-        // Retry after simulated Postgres commit failure must not double-count u1 or retain u2.
         let retry = engine.apply_batch(&[event("u1", 15, 30.0)]).unwrap();
         assert_eq!(retry.online_updates[0].features["txn_count_1h"], Some(2.0));
         assert_eq!(retry.online_updates[0].features["txn_sum_1h"], Some(50.0));
@@ -479,5 +785,17 @@ feature_views:
                 .entities
                 .contains_key("u2")
         );
+    }
+
+    #[test]
+    fn deserializes_legacy_checkpoint_without_min_max_or_hll_fields() {
+        let legacy_json = r#"{"stats":{"amount":{"count":2,"sum":35.0}}}"#;
+        let bucket: TileBucket = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(bucket.stats["amount"].count, 2);
+        assert_eq!(bucket.stats["amount"].sum, 35.0);
+        assert_eq!(bucket.stats["amount"].min, None);
+        assert_eq!(bucket.stats["amount"].max, None);
+        assert!(bucket.filtered_stats.is_empty());
+        assert!(bucket.hll_stats.is_empty());
     }
 }

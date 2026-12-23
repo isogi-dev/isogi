@@ -7,6 +7,7 @@ use isogi_core::{FeatureConfig, FsError, FsResult};
 use isogi_server::{AppState, serve};
 use isogi_store_offline::OfflineStore;
 use isogi_store_online::OnlineStore;
+use tracing_subscriber::EnvFilter;
 
 const DEFAULT_READ_CACHE_MAX_ENTRIES: usize = 250_000;
 
@@ -17,6 +18,7 @@ USAGE:
   isogi apply --config <features.yaml> --database-url <url>
   isogi serve --config <features.yaml> --database-url <url> [--offline-store duckdb|clickhouse] [--duckdb-path <path>] [--clickhouse-url <url>] [--bind <addr>] [--read-cache] [--read-cache-max-entries <n>]
   isogi materialize [--offline-store duckdb|clickhouse] [--duckdb-path <path>] [--clickhouse-url <url>] --output <file.parquet> [--feature-view <name>]
+  isogi join --input <labels.parquet|labels.csv> --output <train.parquet|train.csv> --feature-view <name> [--entity-col <col>] [--timestamp-col <col>] [--features <f1,f2,...>] [--config <features.yaml>] [--offline-store duckdb|clickhouse] [--duckdb-path <path>] [--clickhouse-url <url>]
 
 ENV DEFAULTS:
   FEATURES_CONFIG        default: features.yaml
@@ -31,7 +33,23 @@ ENV DEFAULTS:
   BIND_ADDR              default: 127.0.0.1:8080
   READ_CACHE             set to 1/true to enable optional in-memory read-through cache
   READ_CACHE_MAX_ENTRIES default: 250000
+  RUST_LOG               default: isogi=info
+  LOG_FORMAT             default: text (set to json for structured JSON logs)
 ";
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("isogi=info,isogi_server=info"));
+    let log_format = env::var("LOG_FORMAT").unwrap_or_default();
+    if matches!(log_format.as_str(), "json" | "JSON") {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
+}
 
 fn take_flag(args: &[String], flag: &str) -> FsResult<Option<String>> {
     let mut i = 0;
@@ -160,6 +178,7 @@ async fn run() -> FsResult<()> {
             Ok(())
         }
         "serve" => {
+            init_tracing();
             let cfg_path = config_path_arg(rest)?;
             let db_url = database_url_arg(rest)?;
             let bind_addr = take_flag(rest, "--bind")?
@@ -189,9 +208,10 @@ async fn run() -> FsResult<()> {
             };
             let config = FeatureConfig::from_path(&cfg_path)?;
             let (offline, offline_label) = open_offline_store(rest, Some(&config))?;
-            println!(
-                "offline store: {} ({offline_label})",
-                offline.backend_name()
+            tracing::info!(
+                offline_store = offline.backend_name(),
+                target = %offline_label,
+                "configured offline store"
             );
             let state =
                 AppState::init_with_stores(config, &db_url, offline, read_cache_cap).await?;
@@ -208,6 +228,76 @@ async fn run() -> FsResult<()> {
             let exported = offline.export_parquet(&output, feature_view.as_deref())?;
             println!(
                 "exported {exported} rows from {offline_label} ({}) to {}",
+                offline.backend_name(),
+                output.display()
+            );
+            Ok(())
+        }
+        "join" => {
+            let input = take_flag(rest, "--input")?
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    FsError::Config("missing required --input <labels.parquet|labels.csv>".into())
+                })?;
+            let output = take_flag(rest, "--output")?
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    FsError::Config("missing required --output <train.parquet|train.csv>".into())
+                })?;
+            let feature_view = take_flag(rest, "--feature-view")?
+                .ok_or_else(|| FsError::Config("missing required --feature-view <name>".into()))?;
+
+            let explicit_cfg = take_flag(rest, "--config")?;
+            let config = match explicit_cfg {
+                Some(p) => Some(FeatureConfig::from_path(&PathBuf::from(p))?),
+                None => None,
+            };
+
+            let view_cfg = config.as_ref().and_then(|c| c.feature_view(&feature_view));
+            if let Some(cfg) = &config
+                && cfg.feature_view(&feature_view).is_none()
+            {
+                return Err(FsError::NotFound(format!(
+                    "unknown feature_view '{feature_view}' in config"
+                )));
+            }
+
+            let entity_col = take_flag(rest, "--entity-col")?
+                .or_else(|| view_cfg.map(|v| v.entity.clone()))
+                .unwrap_or_else(|| "entity_key".to_string());
+            let timestamp_col =
+                take_flag(rest, "--timestamp-col")?.unwrap_or_else(|| "timestamp".to_string());
+
+            let explicit_features: Option<Vec<String>> =
+                take_flag(rest, "--features")?.map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                });
+            let requested_features: Vec<String> = match (explicit_features, view_cfg) {
+                (Some(list), Some(v)) => v.resolve_features(Some(&list))?,
+                (Some(list), None) => list,
+                (None, Some(v)) => v.resolve_features(None)?,
+                (None, None) => Vec::new(),
+            };
+
+            let (offline, offline_label) = open_offline_store(rest, config.as_ref())?;
+            let stats = offline.join_dataset_file(
+                &input,
+                &output,
+                &feature_view,
+                &entity_col,
+                &timestamp_col,
+                &requested_features,
+            )?;
+            println!(
+                "joined {} rows ({} matched) with {} feature(s) [{}] from {offline_label} ({}) -> {}",
+                stats.input_rows,
+                stats.matched_rows,
+                stats.features.len(),
+                stats.features.join(", "),
                 offline.backend_name(),
                 output.display()
             );

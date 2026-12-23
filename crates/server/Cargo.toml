@@ -12,6 +12,7 @@ isogi-store-offline = { path = "../store-offline" }
 isogi-store-online = { path = "../store-online" }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
 
 [dev-dependencies]
 http-body-util = "0.1"
