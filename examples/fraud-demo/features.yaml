@@ -1,0 +1,40 @@
+project: fraud_radar_demo
+
+entities:
+  - name: user_id
+    value_type: string
+    description: Unique shopper/cardholder ID
+
+feature_views:
+  - name: user_fraud_1h
+    entity: user_id
+    source: payments
+    tile_size: 1m
+    features:
+      - name: txn_count_1h
+        aggregation: count
+        field: amount
+        window: 1h
+      - name: txn_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+      - name: txn_avg_1h
+        aggregation: avg
+        field: amount
+        window: 1h
+      - name: txn_max_1h
+        aggregation: max
+        field: amount
+        window: 1h
+      - name: declined_high_value_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+        where:
+          amount: { gte: 100.0 }
+          status: "declined"
+      - name: distinct_merchants_1h
+        aggregation: approx_distinct
+        field: merchant_id
+        window: 1h

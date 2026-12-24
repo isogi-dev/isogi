@@ -1,33 +1,44 @@
 # Isogi — Fast, Single-Binary Streaming Feature Store in Rust
 
 [![CI](https://github.com/isogi-dev/isogi/actions/workflows/ci.yml/badge.svg)](https://github.com/isogi-dev/isogi/actions/workflows/ci.yml)
+[![Kafka Connect E2E](https://github.com/isogi-dev/isogi-kafka-connect/actions/workflows/e2e.yml/badge.svg)](https://github.com/isogi-dev/isogi-kafka-connect/actions/workflows/e2e.yml)
 ![Status](https://img.shields.io/badge/status-v0.1.0--alpha-orange)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 **Real-time rolling-window ML features in a single Rust binary — no Flink, no Spark, no Redis. Just Isogi + the Postgres you already run.**
 
-Built for teams that need sliding-window velocity features (like fraud/risk counters: `txn_count_1h`, `txn_sum_1h`, `txn_avg_1h`) with zero training-serving skew:
-1. **Postgres** (mandatory Online Store) for durable, low-latency online feature serving and rolling-window tile checkpoints.
-2. **DuckDB / Parquet** (Offline Store) via Arrow `RecordBatch` appends for historical storage and leak-free point-in-time (`ASOF LEFT JOIN`) training data retrieval.
+Built for teams that need sliding-window velocity features (fraud/risk scoring, rate signals, abuse detection) with zero training-serving skew:
+1. **Postgres** (mandatory Online Store) for durable, low-latency serving, tile checkpoints, transactional outbox, and optional `event_id` deduplication.
+2. **DuckDB / Parquet** (default embedded Offline Store) or **ClickHouse** (HTTP, `ReplacingMergeTree` + native `ASOF LEFT JOIN`) for leak-free point-in-time training data.
+3. **Kafka Connect / Redpanda Connect** ready via [`isogi-dev/isogi-kafka-connect`](https://github.com/isogi-dev/isogi-kafka-connect).
 
 ## Architecture
 
 ```text
-             HTTP JSON (/v1/ingest)
-                      │
-                      ▼
-       In-Memory Tiled Window Engine
-      (1m buckets, late-event folding,
-          eviction + checkpoints)
-                      │
-          ┌───────────┴───────────┐
-          ▼                       ▼
-      Postgres               DuckDB + Parquet
-  (online_features +      (Arrow RecordBatch
-  engine_tile_state)       + ASOF LEFT JOIN)
-          │                       │
-          ▼                       ▼
-   /v1/features/online     /v1/features/offline
+   Kafka / Redpanda Connect / HTTP JSON
+                   │
+                   ▼
+           POST /v1/ingest
+       (optional event_id dedup)
+                   │
+                   ▼
+    In-Memory Tiled Window Engine
+  (sum/count/avg/min/max/approx_distinct,
+   where filters, late folding, checkpoints)
+                   │
+       ┌───────────┴───────────┐
+       ▼                       ▼
+   Postgres              Offline Outbox
+ (online_features +          Drainer
+  engine_tile_state +          │
+  ingest_dedup)       ┌────────┴────────┐
+       │              ▼                 ▼
+  [--read-cache]   DuckDB           ClickHouse
+       │         (+ Parquet)      (HTTP + Parquet)
+       ▼              └────────┬────────┘
+ /v1/features/online           ▼
+ /metrics              /v1/features/offline
+ /health               isogi join / materialize
 ```
 
 ## Cargo Workspace Layout
@@ -121,6 +132,40 @@ Both `--input` and `--output` accept `.parquet` or `.csv` and preserve all origi
 
 ### Fraud / Risk Features, Idempotent Ingest & Observability
 
+```yaml
+project: ecommerce_fraud
+
+entities:
+  - name: user_id
+    value_type: string
+
+feature_views:
+  - name: user_fraud_1h
+    entity: user_id
+    tile_size: 1m
+    features:
+      - name: txn_count_1h
+        aggregation: count
+        field: amount
+        window: 1h
+      - name: txn_max_1h
+        aggregation: max
+        field: amount
+        window: 1h
+      - name: declined_high_value_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+        where:
+          amount: { gte: 100.0 }
+          status: "declined"
+          country: { in: ["US", "GB"] }
+      - name: distinct_merchants_1h
+        aggregation: approx_distinct
+        field: merchant_id
+        window: 1h
+```
+
 - **Aggregations:** `sum`, `count`, `avg`, `min`, `max`, and `approx_distinct` (sparse HyperLogLog sketch, checkpoint-safe across restarts).
 - **Filtered windows (`where`):** Scalar equality (`status: "declined"`) or operator maps (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`) evaluated over `event.values` and `event.attributes`.
 - **Idempotent ingestion (`event_id`):** Pass optional `event_id` on `IngestEvent` objects to deduplicate both within a batch and across retries atomically via Postgres `ingest_dedup` (zero overhead when omitted).
@@ -128,7 +173,13 @@ Both `--input` and `--output` accept `.parquet` or `.csv` and preserve all origi
 
 ### Optional: Use ClickHouse as the offline store
 
-DuckDB is the default zero-dependency offline store. To use ClickHouse instead, pass flags (or configure `offline_store` in `features.yaml`):
+DuckDB is the default zero-dependency offline store. Start Postgres + ClickHouse locally with the Compose profile:
+
+```bash
+docker compose --profile clickhouse up -d
+```
+
+Then pass flags (or configure `offline_store` in `features.yaml`):
 
 ```bash
 cargo run --bin isogi -- serve \
@@ -137,7 +188,9 @@ cargo run --bin isogi -- serve \
   --offline-store clickhouse \
   --clickhouse-url http://localhost:8123 \
   --clickhouse-db isogi \
-  --clickhouse-table offline_feature_history
+  --clickhouse-table offline_feature_history \
+  --clickhouse-user isogi \
+  --clickhouse-password isogi
 ```
 
 ```yaml
@@ -148,7 +201,17 @@ offline_store:
   table: offline_feature_history
 ```
 
-ClickHouse uses `ReplacingMergeTree` (deduplicated by `outbox_id`) and native `ASOF LEFT JOIN` (`join_use_nulls = 1`). `isogi materialize` also works with ClickHouse by streaming `FORMAT Parquet` directly to disk.
+ClickHouse uses `ReplacingMergeTree` (deduplicated by `outbox_id`) and native `ASOF LEFT JOIN` (`join_use_nulls = 1`). `isogi materialize` (`FORMAT Parquet`) and `isogi join` both work against ClickHouse, and CI tests against a real `clickhouse/clickhouse-server:24.8-alpine` container (`crates/server/tests/clickhouse_e2e.rs`).
+
+## Showcase: Real-Time Fraud Radar
+
+A zero-dependency live web demo lives in [examples/fraud-demo/](examples/fraud-demo/README.md):
+
+```bash
+python3 examples/fraud-demo/server.py   # http://127.0.0.1:8090
+```
+
+Streams live payments through Isogi, scores `ALLOW` / `REVIEW` / `BLOCK` in real time using `where` filters + HyperLogLog `approx_distinct`, polls `GET /metrics`, and lets you click **Inject Fraud Burst** or **Replay Duplicate Batch** (proving `event_id` deduplication prevents double-counting).
 
 ## Testing
 
@@ -173,7 +236,12 @@ To run only the unit tests without Postgres:
 cargo test --workspace --lib
 ```
 
-The end-to-end integration test (`crates/server/tests/mvp_e2e.rs`) ingests 5 events across multiple entities, verifies online features from Postgres, verifies leak-free point-in-time `ASOF LEFT JOIN` results from DuckDB, and verifies rolling-window recovery from Postgres checkpoints on restart.
+The integration suite ([crates/server/tests/mvp_e2e.rs](crates/server/tests/mvp_e2e.rs)) covers:
+- End-to-end ingest → Postgres → outbox drain → DuckDB `ASOF LEFT JOIN` → checkpoint restart recovery.
+- Read-cache write-through, full-vector miss fill, subset safety, and stats.
+- `event_id` deduplication (in-batch + cross-request retries), fraud aggregations (`max`, `where`, `approx_distinct`), and Prometheus `GET /metrics`.
+
+A full-stack daily E2E test (`Apache Kafka 4.4 KRaft` → `Kafka Connect` plugin JAR → `Isogi` → `Postgres 16` → `DuckDB` → `Parquet`) also runs automatically in [`isogi-dev/isogi-kafka-connect`](https://github.com/isogi-dev/isogi-kafka-connect/actions/workflows/e2e.yml).
 
 ## Benchmarks (Isogi vs Feast 0.69.0, 100k entities, same Postgres 16)
 

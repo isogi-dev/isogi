@@ -16,5 +16,26 @@ services:
       timeout: 3s
       retries: 10
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: isogi-clickhouse
+    profiles: ["clickhouse"]
+    environment:
+      CLICKHOUSE_DB: isogi
+      CLICKHOUSE_USER: isogi
+      CLICKHOUSE_PASSWORD: isogi
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - chdata:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping | grep -q Ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
 volumes:
   pgdata:
+  chdata:
