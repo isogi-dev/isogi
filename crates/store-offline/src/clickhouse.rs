@@ -174,9 +174,10 @@ impl ClickHouseStore {
             "SELECT q.entity_key, q.request_ts_ms, h.event_ts_ms, h.features_json \
              FROM ({q_cte}) AS q \
              ASOF LEFT JOIN (\
-                SELECT entity_key, event_ts_ms, features_json \
+                SELECT entity_key, event_ts_ms, argMax(features_json, outbox_id) AS features_json \
                 FROM {} FINAL \
-                WHERE feature_view = '{fv_escaped}'\
+                WHERE feature_view = '{fv_escaped}' \
+                GROUP BY entity_key, event_ts_ms\
              ) AS h \
                ON q.entity_key = h.entity_key \
               AND q.request_ts_ms >= h.event_ts_ms \
@@ -230,6 +231,8 @@ impl ClickHouseStore {
                 request_ts_ms,
                 feature_ts_ms,
                 features,
+                stale: None,
+                age_ms: None,
             });
         }
         Ok(out)

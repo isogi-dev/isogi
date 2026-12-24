@@ -168,8 +168,9 @@ feature_views:
 
 - **Aggregations:** `sum`, `count`, `avg`, `min`, `max`, and `approx_distinct` (sparse HyperLogLog sketch, checkpoint-safe across restarts).
 - **Filtered windows (`where`):** Scalar equality (`status: "declined"`) or operator maps (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`) evaluated over `event.values` and `event.attributes`.
-- **Idempotent ingestion (`event_id`):** Pass optional `event_id` on `IngestEvent` objects to deduplicate both within a batch and across retries atomically via Postgres `ingest_dedup` (zero overhead when omitted).
-- **Metrics & logging:** Scrape Prometheus exposition metrics at `GET /metrics` (request counters, dedup/late-drop counters, outbox lag/drains, cache stats, and latency histograms). Control structured `tracing` logs with `RUST_LOG` and `LOG_FORMAT=json`.
+- **Idempotent ingestion (`event_id`):** Pass optional `event_id` on `IngestEvent` objects to deduplicate both within a batch and across retries atomically via Postgres `ingest_dedup` (zero overhead when omitted). Set `DEDUP_RETENTION=7d` (or `24h`, etc.) to periodically prune expired markers.
+- **Freshness TTL & multi-view serving:** Set optional `ttl: 1h` on a `feature_view` (or pass per-request `max_age` + `null_if_stale: true`) to flag/mask stale vectors and alert on `isogi_online_stale_total` / `isogi_offline_stale_total`. Fetch multiple views for a batch of entities in **one HTTP call and one Postgres query** via `POST /v1/features/online/batch`.
+- **Metrics & logging:** Scrape Prometheus exposition metrics at `GET /metrics` (request counters, dedup/prune/stale/late-drop counters, outbox lag/drains, cache stats, and latency histograms). Control structured `tracing` logs with `RUST_LOG` and `LOG_FORMAT=json`.
 
 ### Optional: Use ClickHouse as the offline store
 
@@ -263,7 +264,7 @@ Also verified on public **GitHub Actions `ubuntu-latest` (`4 vCPU x86_64`)** —
 
 - **Dual-write durability:** `POST /v1/ingest` commits `online_features`, `engine_tile_state`, `offline_outbox`, and `ingest_dedup` (when `event_id` is present) atomically in one Postgres transaction (with in-memory engine rollback on commit failure). A background drainer flushes outbox batches into DuckDB/ClickHouse idempotently by `outbox_id` and reports lag via `offline_outbox_pending` on `/health` and `/metrics`.
 - **Connectors:** Kafka Connect Sink plugin and Redpanda Connect YAML pipeline live in [`isogi-dev/isogi-kafka-connect`](https://github.com/isogi-dev/isogi-kafka-connect) with daily E2E CI.
-- **Scale:** Single-node in-memory engine today; sharding/horizontal scale and `ingest_dedup` TTL compaction are future milestones.
+- **Scale:** Single-node in-memory engine today; sharding/horizontal scale and remote-network/gRPC benchmarks are future milestones.
 
 ## Contributing & License
 

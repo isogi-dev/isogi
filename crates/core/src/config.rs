@@ -65,6 +65,8 @@ pub struct FeatureViewConfig {
     pub source: Option<String>,
     #[serde(default = "default_tile_size")]
     pub tile_size: String,
+    #[serde(default)]
+    pub ttl: Option<String>,
     pub features: Vec<FeatureSpec>,
 }
 
@@ -204,6 +206,14 @@ impl FeatureConfig {
                     view.name, view.tile_size
                 ))
             })?;
+            if let Some(ttl) = &view.ttl {
+                parse_duration_ms(ttl).map_err(|err| {
+                    FsError::Validation(format!(
+                        "feature_view '{}' invalid ttl '{ttl}': {err}",
+                        view.name
+                    ))
+                })?;
+            }
 
             let mut feature_names = HashSet::new();
             for feature in &view.features {
@@ -331,6 +341,10 @@ impl FeatureConfig {
 impl FeatureViewConfig {
     pub fn tile_size_ms(&self) -> FsResult<i64> {
         parse_duration_ms(&self.tile_size)
+    }
+
+    pub fn ttl_ms(&self) -> FsResult<Option<i64>> {
+        self.ttl.as_deref().map(parse_duration_ms).transpose()
     }
 
     pub fn max_window_ms(&self) -> FsResult<i64> {

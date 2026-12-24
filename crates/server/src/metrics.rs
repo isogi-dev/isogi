@@ -66,10 +66,13 @@ pub struct Metrics {
     pub ingest_errors_total: AtomicU64,
     pub online_requests_total: AtomicU64,
     pub online_keys_total: AtomicU64,
+    pub online_stale_total: AtomicU64,
     pub offline_requests_total: AtomicU64,
     pub offline_rows_total: AtomicU64,
+    pub offline_stale_total: AtomicU64,
     pub outbox_drained_rows_total: AtomicU64,
     pub outbox_drain_errors_total: AtomicU64,
+    pub dedup_pruned_total: AtomicU64,
     pub ingest_duration_seconds: LatencyHistogram,
     pub online_duration_seconds: LatencyHistogram,
     pub offline_duration_seconds: LatencyHistogram,
@@ -128,6 +131,12 @@ impl Metrics {
         );
         write_counter(
             &mut out,
+            "isogi_online_stale_total",
+            "Total online feature rows flagged stale by view ttl or request max_age.",
+            self.online_stale_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
             "isogi_offline_requests_total",
             "Total POST /v1/features/offline requests.",
             self.offline_requests_total.load(Ordering::Relaxed),
@@ -140,6 +149,12 @@ impl Metrics {
         );
         write_counter(
             &mut out,
+            "isogi_offline_stale_total",
+            "Total offline feature rows flagged stale by view ttl or request max_age.",
+            self.offline_stale_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
             "isogi_outbox_drained_rows_total",
             "Total offline_outbox rows drained to the offline store.",
             self.outbox_drained_rows_total.load(Ordering::Relaxed),
@@ -149,6 +164,12 @@ impl Metrics {
             "isogi_outbox_drain_errors_total",
             "Total background offline_outbox drain errors.",
             self.outbox_drain_errors_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "isogi_dedup_pruned_total",
+            "Total expired ingest_dedup rows pruned by DEDUP_RETENTION.",
+            self.dedup_pruned_total.load(Ordering::Relaxed),
         );
 
         if let Some(pending) = outbox_pending {

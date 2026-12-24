@@ -9,8 +9,9 @@ pub use config::{
 pub use error::{FsError, FsResult};
 pub use types::{
     FeatureUpdate, IngestEvent, IngestRequest, IngestResponse, OfflineFeatureRow,
-    OfflineFeaturesRequest, OfflineFeaturesResponse, OfflineQueryRow, OnlineFeatureRow,
-    OnlineFeaturesRequest, OnlineFeaturesResponse, OutboxRow,
+    OfflineFeaturesRequest, OfflineFeaturesResponse, OfflineQueryRow, OnlineBatchRequest,
+    OnlineBatchResponse, OnlineFeatureRow, OnlineFeaturesRequest, OnlineFeaturesResponse,
+    OnlineViewRequest, OutboxRow,
 };
 
 #[cfg(test)]

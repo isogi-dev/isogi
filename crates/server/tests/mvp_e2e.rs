@@ -477,6 +477,141 @@ feature_views:
     sqlx_cleanup_view(&db_url, view_name).await;
 }
 
+#[tokio::test]
+async fn batch_online_ttl_freshness_and_dedup_pruning() {
+    let _guard = TEST_LOCK.lock().await;
+    let db_url = test_database_url();
+    let v1 = "batch_ttl_v1";
+    let v2 = "batch_ttl_v2";
+    let cfg = FeatureConfig::from_yaml_str(&format!(
+        r#"
+project: batch_ttl_test
+entities:
+  - name: user_id
+    value_type: string
+feature_views:
+  - name: {v1}
+    entity: user_id
+    tile_size: 1m
+    ttl: 5m
+    features:
+      - name: txn_count_1h
+        aggregation: count
+        field: amount
+        window: 1h
+  - name: {v2}
+    entity: user_id
+    tile_size: 1m
+    features:
+      - name: txn_sum_1h
+        aggregation: sum
+        field: amount
+        window: 1h
+"#
+    ))
+    .expect("valid multi-view config");
+    sqlx_cleanup_view(&db_url, v1).await;
+    sqlx_cleanup_view(&db_url, v2).await;
+
+    let state = AppState::init_with_cache(cfg, &db_url, None, Some(1_024))
+        .await
+        .expect("init AppState");
+    let app = build_router(state.clone());
+
+    // Old timestamp (2020) guarantees TTL staleness on online read.
+    let ingest_payload = json!({
+        "events": [
+            { "event_id": "d1", "feature_view": v1, "entity_key": "u1", "timestamp": "2020-01-01T00:00:00Z", "values": { "amount": 10.0 } },
+            { "event_id": "d2", "feature_view": v2, "entity_key": "u1", "timestamp": "2020-01-01T00:00:00Z", "values": { "amount": 75.0 } }
+        ]
+    });
+    let (status, body) = send_json(app.clone(), "POST", "/v1/ingest", Some(ingest_payload)).await;
+    assert_eq!(status, StatusCode::OK, "ingest failed: {body}");
+
+    // 1. Multi-view batch online read in ONE call (v1 has ttl: 5m -> flagged stale; v2 has no ttl -> fresh).
+    let (status, body) = send_json(
+        app.clone(),
+        "POST",
+        "/v1/features/online/batch",
+        Some(json!({
+            "entity_keys": ["u1", "missing"],
+            "views": [
+                { "feature_view": v1 },
+                { "feature_view": v2 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "batch online failed: {body}");
+    let batch: isogi_core::OnlineBatchResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(batch.results.len(), 2);
+    assert_eq!(batch.results[0].feature_view, v1);
+    assert_eq!(batch.results[0].results[0].stale, Some(true));
+    assert_eq!(
+        batch.results[0].results[0].features.get("txn_count_1h"),
+        Some(&Some(1.0))
+    );
+    assert_eq!(batch.results[1].feature_view, v2);
+    assert_eq!(batch.results[1].results[0].stale, None);
+    assert_eq!(
+        batch.results[1].results[0].features.get("txn_sum_1h"),
+        Some(&Some(75.0))
+    );
+    assert_eq!(batch.results[0].results[1].event_ts_ms, None);
+
+    // 2. Per-request max_age override + null_if_stale masks stale values cleanly.
+    let (status, body) = send_json(
+        app.clone(),
+        "POST",
+        "/v1/features/online",
+        Some(json!({
+            "feature_view": v2,
+            "entity_keys": ["u1"],
+            "max_age": "1m",
+            "null_if_stale": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "max_age override failed: {body}");
+    let overridden: OnlineFeaturesResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(overridden.results[0].stale, Some(true));
+    assert_eq!(
+        overridden.results[0].features.get("txn_sum_1h"),
+        Some(&None)
+    );
+
+    // 3. Prometheus exposes isogi_online_stale_total >= 2.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        text.contains("isogi_online_stale_total 2"),
+        "metrics:\n{text}"
+    );
+
+    // 4. DEDUP pruning deletes expired rows cleanly.
+    let pruned = state.online.prune_dedup_older_than_secs(0.0).await.unwrap();
+    assert!(
+        pruned >= 2,
+        "expected at least 2 pruned dedup rows, got {pruned}"
+    );
+
+    sqlx_cleanup_view(&db_url, v1).await;
+    sqlx_cleanup_view(&db_url, v2).await;
+}
+
 async fn sqlx_cleanup(db_url: &str) {
     sqlx_cleanup_view(db_url, "user_transactions_1h").await;
 }

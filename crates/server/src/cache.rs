@@ -103,6 +103,8 @@ impl OnlineCache {
                     entity_key: entity_key.to_string(),
                     event_ts_ms: Some(entry.event_ts_ms),
                     features,
+                    stale: None,
+                    age_ms: None,
                 }
             });
 

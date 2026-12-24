@@ -429,6 +429,19 @@ impl OnlineStore {
         Ok(count)
     }
 
+    /// Deletes `ingest_dedup` rows older than `max_age_secs` based on ingestion wall-clock time
+    /// (`created_at`), so late historical backfill events are not prematurely evicted.
+    pub async fn prune_dedup_older_than_secs(&self, max_age_secs: f64) -> FsResult<u64> {
+        let res = sqlx::query(
+            "DELETE FROM ingest_dedup WHERE created_at < NOW() - ($1::double precision * INTERVAL '1 second')",
+        )
+        .bind(max_age_secs.max(0.0))
+        .execute(&self.pool)
+        .await
+        .map_err(|err| FsError::Internal(format!("postgres prune ingest_dedup failed: {err}")))?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn load_checkpoints(&self, feature_view: &str) -> FsResult<Vec<EntityCheckpoint>> {
         let rows = sqlx::query(
             r#"
@@ -504,6 +517,8 @@ impl OnlineStore {
                 entity_key: key.clone(),
                 event_ts_ms,
                 features,
+                stale: None,
+                age_ms: None,
             }]);
         }
 
@@ -549,10 +564,49 @@ impl OnlineStore {
                 entity_key: key.clone(),
                 event_ts_ms,
                 features,
+                stale: None,
+                age_ms: None,
             });
         }
 
         Ok(results)
+    }
+
+    /// Fetches multiple `(feature_view, entity_key)` pairs in a **single** Postgres round-trip
+    /// using the `(entity_key, feature_view)` primary key.
+    pub async fn get_online_features_batch(
+        &self,
+        feature_views: &[String],
+        entity_keys: &[String],
+    ) -> FsResult<HashMap<(String, String), (i64, BTreeMap<String, Option<f64>>)>> {
+        let mut out = HashMap::new();
+        if feature_views.is_empty() || entity_keys.is_empty() {
+            return Ok(out);
+        }
+
+        let rows = sqlx::query(
+            r#"
+            SELECT feature_view, entity_key, event_ts_ms, features
+            FROM online_features
+            WHERE entity_key = ANY($1)
+              AND feature_view = ANY($2)
+            "#,
+        )
+        .bind(entity_keys)
+        .bind(feature_views)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| FsError::Internal(format!("postgres batch online lookup failed: {err}")))?;
+
+        for row in rows {
+            let fv: String = row.get("feature_view");
+            let ek: String = row.get("entity_key");
+            let ts: i64 = row.get("event_ts_ms");
+            let SqlxJson(stored): SqlxJson<BTreeMap<String, Option<f64>>> = row.get("features");
+            out.insert((fv, ek), (ts, stored));
+        }
+
+        Ok(out)
     }
 }
 

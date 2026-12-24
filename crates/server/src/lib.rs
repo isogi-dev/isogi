@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use cache::OnlineCache;
 use isogi_core::{
     FeatureConfig, FsError, FsResult, IngestEvent, IngestRequest, IngestResponse,
-    OfflineFeaturesRequest, OfflineFeaturesResponse, OnlineFeatureRow, OnlineFeaturesRequest,
-    OnlineFeaturesResponse,
+    OfflineFeaturesRequest, OfflineFeaturesResponse, OnlineBatchRequest, OnlineBatchResponse,
+    OnlineFeatureRow, OnlineFeaturesRequest, OnlineFeaturesResponse, parse_duration_ms,
 };
 use isogi_engine::StreamingEngine;
 use isogi_store_offline::OfflineStore;
@@ -27,6 +27,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 const OUTBOX_DRAIN_BATCH: i64 = 1_000;
 const OUTBOX_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DEDUP_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,6 +43,7 @@ pub struct AppState {
     outbox_notify: Arc<Notify>,
     read_cache: Option<Arc<OnlineCache>>,
     metrics: Arc<Metrics>,
+    dedup_retention: Option<Duration>,
 }
 
 impl AppState {
@@ -88,12 +90,21 @@ impl AppState {
             engine.restore_checkpoints(checkpoints)?;
         }
 
+        let dedup_retention = match std::env::var("DEDUP_RETENTION") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let ms = parse_duration_ms(&raw)?;
+                Some(Duration::from_millis(ms as u64))
+            }
+            _ => None,
+        };
+
         tracing::info!(
             project = %config.project,
             feature_views = config.feature_views.len(),
             offline_store = offline.backend_name(),
             restored_entities,
             read_cache = read_cache_max_entries.is_some(),
+            dedup_retention_secs = dedup_retention.map(|d| d.as_secs()),
             "isogi state initialized"
         );
 
@@ -109,6 +120,7 @@ impl AppState {
             outbox_notify: Arc::new(Notify::new()),
             read_cache,
             metrics: Arc::new(Metrics::default()),
+            dedup_retention,
         })
     }
 
@@ -166,11 +178,28 @@ impl AppState {
 
             let mut tick = tokio::time::interval(OUTBOX_POLL_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut prune_tick = tokio::time::interval(DEDUP_PRUNE_INTERVAL);
+            prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
                     _ = state.outbox_notify.notified() => {}
                     _ = tick.tick() => {}
+                    _ = prune_tick.tick(), if state.dedup_retention.is_some() => {
+                        if let Some(retention) = state.dedup_retention {
+                            match state.online.prune_dedup_older_than_secs(retention.as_secs_f64()).await {
+                                Ok(pruned) if pruned > 0 => {
+                                    state.metrics.dedup_pruned_total.fetch_add(pruned, Ordering::Relaxed);
+                                    tracing::debug!(pruned, "pruned expired ingest_dedup rows");
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "ingest_dedup prune failed");
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
@@ -224,6 +253,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/v1/ingest", post(ingest))
         .route("/v1/features/online", post(get_online_features))
+        .route("/v1/features/online/batch", post(get_online_features_batch))
         .route("/v1/features/offline", post(get_offline_features))
         .with_state(state)
 }
@@ -460,6 +490,50 @@ async fn ingest_inner(
     })
 }
 
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn resolve_ttl_ms(
+    view_ttl_ms: Option<i64>,
+    request_max_age: Option<&str>,
+) -> FsResult<Option<i64>> {
+    match request_max_age {
+        Some(raw) => Ok(Some(parse_duration_ms(raw)?)),
+        None => Ok(view_ttl_ms),
+    }
+}
+
+fn apply_online_freshness(
+    row: &mut OnlineFeatureRow,
+    ttl_ms: Option<i64>,
+    null_if_stale: bool,
+    now_ms: i64,
+    metrics: &Metrics,
+) {
+    let Some(ttl) = ttl_ms else {
+        return;
+    };
+    let Some(event_ts) = row.event_ts_ms else {
+        return;
+    };
+    let age = (now_ms - event_ts).max(0);
+    let is_stale = age > ttl;
+    row.age_ms = Some(age);
+    row.stale = Some(is_stale);
+    if is_stale {
+        metrics.online_stale_total.fetch_add(1, Ordering::Relaxed);
+        if null_if_stale {
+            for val in row.features.values_mut() {
+                *val = None;
+            }
+        }
+    }
+}
+
 async fn get_online_features(
     State(state): State<AppState>,
     Json(req): Json<OnlineFeaturesRequest>,
@@ -479,8 +553,9 @@ async fn get_online_features(
         .feature_view(&req.feature_view)
         .ok_or_else(|| FsError::NotFound(format!("unknown feature_view '{}'", req.feature_view)))?;
     let requested = view.resolve_features(req.features.as_deref())?;
+    let ttl_ms = resolve_ttl_ms(view.ttl_ms()?, req.max_age.as_deref())?;
 
-    let results = if let Some(cache) = &state.read_cache {
+    let mut results = if let Some(cache) = &state.read_cache {
         let mut results: Vec<Option<OnlineFeatureRow>> = Vec::with_capacity(req.entity_keys.len());
         let mut miss_positions = Vec::new();
         let mut miss_keys = Vec::new();
@@ -520,13 +595,20 @@ async fn get_online_features(
             }
         }
 
-        results.into_iter().flatten().collect()
+        results.into_iter().flatten().collect::<Vec<_>>()
     } else {
         state
             .online
             .get_online_features(&view.name, &req.entity_keys, &requested)
             .await?
     };
+
+    if ttl_ms.is_some() {
+        let now_ms = now_epoch_ms();
+        for row in &mut results {
+            apply_online_freshness(row, ttl_ms, req.null_if_stale, now_ms, &state.metrics);
+        }
+    }
 
     state
         .metrics
@@ -538,6 +620,160 @@ async fn get_online_features(
         entity_name: view.entity.clone(),
         results,
     }))
+}
+
+async fn get_online_features_batch(
+    State(state): State<AppState>,
+    Json(req): Json<OnlineBatchRequest>,
+) -> Result<Json<OnlineBatchResponse>, ApiError> {
+    let started = Instant::now();
+    state
+        .metrics
+        .online_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    state.metrics.online_keys_total.fetch_add(
+        (req.entity_keys.len() * req.views.len()) as u64,
+        Ordering::Relaxed,
+    );
+
+    if req.views.is_empty() {
+        state
+            .metrics
+            .online_duration_seconds
+            .observe(started.elapsed());
+        return Ok(Json(OnlineBatchResponse {
+            results: Vec::new(),
+        }));
+    }
+
+    let request_max_age_ms = req.max_age.as_deref().map(parse_duration_ms).transpose()?;
+
+    struct ViewPlan {
+        name: String,
+        entity_name: String,
+        requested: Vec<String>,
+        all_features: Vec<String>,
+        ttl_ms: Option<i64>,
+        rows: Vec<Option<OnlineFeatureRow>>,
+    }
+
+    let mut plans = Vec::with_capacity(req.views.len());
+    let mut miss_views = HashSet::new();
+    let mut miss_keys = HashSet::new();
+
+    for vreq in &req.views {
+        let view = state
+            .config
+            .feature_view(&vreq.feature_view)
+            .ok_or_else(|| {
+                FsError::NotFound(format!("unknown feature_view '{}'", vreq.feature_view))
+            })?;
+        let requested = view.resolve_features(vreq.features.as_deref())?;
+        let all_features: Vec<String> = view.features.iter().map(|f| f.name.clone()).collect();
+        let ttl_ms = request_max_age_ms.or(view.ttl_ms()?);
+
+        let mut rows = Vec::with_capacity(req.entity_keys.len());
+        for key in &req.entity_keys {
+            if let Some(cache) = &state.read_cache
+                && let Some(hit) = cache.get(&view.name, key, &requested)
+            {
+                rows.push(Some(hit));
+                continue;
+            }
+            rows.push(None);
+            miss_views.insert(view.name.clone());
+            miss_keys.insert(key.clone());
+        }
+
+        plans.push(ViewPlan {
+            name: view.name.clone(),
+            entity_name: view.entity.clone(),
+            requested,
+            all_features,
+            ttl_ms,
+            rows,
+        });
+    }
+
+    // Single Postgres round-trip across ALL missing (feature_view, entity_key) pairs.
+    let fetched = if !miss_views.is_empty() && !miss_keys.is_empty() {
+        let fv_list: Vec<String> = miss_views.into_iter().collect();
+        let ek_list: Vec<String> = miss_keys.into_iter().collect();
+        state
+            .online
+            .get_online_features_batch(&fv_list, &ek_list)
+            .await?
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let now_ms = now_epoch_ms();
+    let mut out = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let mut results = Vec::with_capacity(req.entity_keys.len());
+        for (key, slot) in req.entity_keys.iter().zip(plan.rows) {
+            let mut row = match slot {
+                Some(hit) => hit,
+                None => match fetched.get(&(plan.name.clone(), key.clone())) {
+                    Some((ts, stored)) => {
+                        if let Some(cache) = &state.read_cache {
+                            let mut full = BTreeMap::new();
+                            for name in &plan.all_features {
+                                full.insert(name.clone(), stored.get(name).copied().flatten());
+                            }
+                            cache.put_if_newer(&plan.name, key, *ts, full);
+                        }
+                        let mut projected = BTreeMap::new();
+                        for name in &plan.requested {
+                            projected.insert(name.clone(), stored.get(name).copied().flatten());
+                        }
+                        OnlineFeatureRow {
+                            entity_key: key.clone(),
+                            event_ts_ms: Some(*ts),
+                            features: projected,
+                            stale: None,
+                            age_ms: None,
+                        }
+                    }
+                    None => {
+                        let mut empty = BTreeMap::new();
+                        for name in &plan.requested {
+                            empty.insert(name.clone(), None);
+                        }
+                        OnlineFeatureRow {
+                            entity_key: key.clone(),
+                            event_ts_ms: None,
+                            features: empty,
+                            stale: None,
+                            age_ms: None,
+                        }
+                    }
+                },
+            };
+            if plan.ttl_ms.is_some() {
+                apply_online_freshness(
+                    &mut row,
+                    plan.ttl_ms,
+                    req.null_if_stale,
+                    now_ms,
+                    &state.metrics,
+                );
+            }
+            results.push(row);
+        }
+        out.push(OnlineFeaturesResponse {
+            feature_view: plan.name,
+            entity_name: plan.entity_name,
+            results,
+        });
+    }
+
+    state
+        .metrics
+        .online_duration_seconds
+        .observe(started.elapsed());
+
+    Ok(Json(OnlineBatchResponse { results: out }))
 }
 
 async fn get_offline_features(
@@ -559,11 +795,34 @@ async fn get_offline_features(
         .feature_view(&req.feature_view)
         .ok_or_else(|| FsError::NotFound(format!("unknown feature_view '{}'", req.feature_view)))?;
     let requested = view.resolve_features(req.features.as_deref())?;
+    let ttl_ms = resolve_ttl_ms(view.ttl_ms()?, req.max_age.as_deref())?;
 
-    let results = state
+    let mut results = state
         .offline
         .asof_join(view.name.clone(), req.rows, requested)
         .await?;
+
+    if let Some(ttl) = ttl_ms {
+        for row in &mut results {
+            if let Some(feat_ts) = row.feature_ts_ms {
+                let age = (row.request_ts_ms - feat_ts).max(0);
+                let is_stale = age > ttl;
+                row.age_ms = Some(age);
+                row.stale = Some(is_stale);
+                if is_stale {
+                    state
+                        .metrics
+                        .offline_stale_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    if req.null_if_stale {
+                        for val in row.features.values_mut() {
+                            *val = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     state
         .metrics

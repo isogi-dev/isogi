@@ -132,7 +132,13 @@ feature_views:
             { "entity_key": "missing", "timestamp": "2026-12-24T10:30:00Z" }
         ]
     });
-    let (status, body) = send_json(app, "POST", "/v1/features/offline", Some(offline_req)).await;
+    let (status, body) = send_json(
+        app.clone(),
+        "POST",
+        "/v1/features/offline",
+        Some(offline_req),
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -159,6 +165,42 @@ feature_views:
     assert_eq!(resp.results[2].features.get("txn_count_1h"), Some(&None));
     assert_eq!(resp.results[3].feature_ts_ms, None);
 
+    // Same-millisecond tie-break: higher outbox_id must deterministically win via argMax.
+    let mut tie_features = std::collections::BTreeMap::new();
+    tie_features.insert("txn_count_1h".to_string(), Some(99.0));
+    tie_features.insert("txn_sum_1h".to_string(), Some(999.0));
+    let tie_row = isogi_core::OutboxRow {
+        id: ids.iter().copied().max().unwrap() + 1000,
+        update: isogi_core::FeatureUpdate {
+            feature_view: view_name.clone(),
+            entity_name: "user_id".to_string(),
+            entity_key: "u1".to_string(),
+            event_ts_ms: 1798107600000, // 2026-12-24T10:20:00Z
+            features: tie_features,
+        },
+    };
+    offline.append_outbox_rows(vec![tie_row]).await.unwrap();
+    let (status, body) = send_json(
+        app,
+        "POST",
+        "/v1/features/offline",
+        Some(json!({
+            "feature_view": view_name,
+            "rows": [{ "entity_key": "u1", "timestamp": "2026-12-24T10:20:00Z" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "tie-break query failed: {body}");
+    let tie_resp: OfflineFeaturesResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        tie_resp.results[0].features.get("txn_count_1h"),
+        Some(&Some(99.0))
+    );
+    assert_eq!(
+        tie_resp.results[0].features.get("txn_sum_1h"),
+        Some(&Some(999.0))
+    );
+
     // Verify Parquet export (FORMAT Parquet) and batch CSV -> Parquet join against real ClickHouse.
     let tmp = std::env::temp_dir().join(format!("isogi_ch_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -168,7 +210,7 @@ feature_views:
     let exported = offline
         .export_parquet(&parquet_path, Some(&view_name))
         .unwrap();
-    assert_eq!(exported, 4);
+    assert_eq!(exported, 5);
     let raw = fs::read(&parquet_path).unwrap();
     assert!(raw.len() > 8 && &raw[..4] == b"PAR1" && &raw[raw.len() - 4..] == b"PAR1");
 

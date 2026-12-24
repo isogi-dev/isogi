@@ -396,6 +396,8 @@ impl DuckDbStore {
                 request_ts_ms,
                 feature_ts_ms,
                 features,
+                stale: None,
+                age_ms: None,
             });
         }
 
@@ -695,11 +697,17 @@ fn join_dataset_with_conn(
          FROM (
              SELECT *, {ts_expr} AS _isogi_req_ts_ms
              FROM _isogi_labels l
+             ORDER BY CAST(l.{entity_q} AS VARCHAR), _isogi_req_ts_ms
          ) l
          ASOF LEFT JOIN (
              SELECT entity_key, event_ts_ms, features_json
              FROM offline_feature_history
              WHERE feature_view = '{fv_escaped}'
+             QUALIFY row_number() OVER (
+                 PARTITION BY entity_key, event_ts_ms
+                 ORDER BY rowid DESC
+             ) = 1
+             ORDER BY entity_key, event_ts_ms
          ) h
            ON CAST(l.{entity_q} AS VARCHAR) = h.entity_key
           AND l._isogi_req_ts_ms >= h.event_ts_ms
@@ -911,6 +919,54 @@ mod tests {
         // Should fail cleanly because feature column txn_sum_1h already exists in out_parquet.
         assert!(stats_csv.is_err());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn join_breaks_same_millisecond_ties_deterministically() {
+        let store = DuckDbStore::open_in_memory().unwrap();
+        // Two updates at the exact same millisecond: latest row (sum=25.0) must win.
+        store
+            .append_updates_sync(&[
+                update("u1", 1_700_000_000_000, 1.0, 10.0),
+                update("u1", 1_700_000_000_000, 2.0, 25.0),
+            ])
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("isogi_tie_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let labels_csv = tmp.join("labels.csv");
+        fs::write(&labels_csv, "user_id,label_ts\nu1,1700000000000\n").unwrap();
+        let out_parquet = tmp.join("out.parquet");
+        let stats = store
+            .join_dataset_file(
+                &labels_csv,
+                &out_parquet,
+                "user_transactions_1h",
+                "user_id",
+                "label_ts",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(stats.input_rows, 1);
+        assert_eq!(stats.matched_rows, 1);
+
+        let conn = store.conn.lock().unwrap();
+        let (cnt, sum): (f64, f64) = conn
+            .query_row(
+                &format!(
+                    "SELECT txn_count_1h, txn_sum_1h FROM read_parquet('{}')",
+                    escape_sql_str(&out_parquet.to_string_lossy())
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cnt, 2.0);
+        assert_eq!(sum, 25.0);
+        drop(conn);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
