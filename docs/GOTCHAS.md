@@ -21,6 +21,7 @@ Hard-won lessons and subtle invariants worth keeping in mind while developing **
 ## CI & Packaging
 
 - **DuckDB v2.0.1 Linux asset name:** DuckDB renamed its Linux release archive from `libduckdb-linux-amd64.zip` to `duckdb-shared-libs-linux-amd64.tar.gz`. [ci.yml](../.github/workflows/ci.yml) dynamically locates `libduckdb.so` inside the extracted directory.
+- **GitHub Actions `--health-cmd` has no shell:** Don't put pipes (`| grep`) in GitHub Actions `services.<name>.options` `--health-cmd` strings. For ClickHouse Alpine, use `--health-cmd "wget -q --spider http://127.0.0.1:8123/ping"` (using `127.0.0.1` instead of `localhost` also avoids IPv6 resolution quirks).
 - **Crates.io:** Do not publish empty placeholder crates; wait until cutting a real release.
 
 ## Architecture & Correctness Invariants
