@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isogi: a streaming feature store in Rust, measured</title>
+<meta name="description" content="Isogi compared with Feast 0.69.0 on identical PostgreSQL 16 hardware across startup, memory, write throughput, and online serving latency — and how it works.">
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
+  --accent: #257de0; --accent-2: #6aabf1; --rest: #b9b9b9; --link: #1b64be; --code: #f0f0f0;
+  --f1: #cce3fd; --f2: #9dc8f7; --f3: #6aabf1; --n0: #efefef;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
+    --accent: #338ced; --accent-2: #1f5ca6; --rest: #5f5f5f; --link: #84b9f3; --code: #262626;
+    --f1: #0c2c58; --f2: #0f4a96; --f3: #1b64be; --n0: #383838;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1040px; margin: 0 auto; padding: 40px 20px 80px; }
+h1 { font-size: 32px; line-height: 1.2; margin: 0 0 12px; letter-spacing: -0.015em; }
+h2 { font-size: 23px; line-height: 1.3; margin: 56px 0 10px; letter-spacing: -0.01em; }
+h3 { font-size: 17px; margin: 28px 0 6px; }
+p, ul, ol { max-width: 740px; margin: 0 0 14px; }
+li { margin-bottom: 6px; }
+a { color: var(--link); }
+code { font: 0.88em ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--code); padding: 1px 4px; border-radius: 3px; }
+.note { color: var(--ink-2); font-size: 14px; }
+nav { margin: 18px 0 0; display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 15px; }
+.filters { position: sticky; top: 0; z-index: 3; background: var(--page); padding: 12px 0; display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; border-bottom: 1px solid var(--grid); font-size: 14px; }
+.filters fieldset { border: 0; margin: 0; padding: 0; display: flex; align-items: center; gap: 4px; }
+.filters legend { float: left; color: var(--ink-2); margin-right: 6px; }
+.filters label { cursor: pointer; position: relative; }
+.filters input { position: absolute; opacity: 0; }
+.filters span { display: inline-block; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--grid); background: var(--surface); }
+.filters input:checked + span { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 600; }
+.filters input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(305px, 1fr)); gap: 16px; margin: 18px 0; }
+figure { margin: 0; background: var(--surface); border: 1px solid var(--grid); border-radius: 10px; padding: 16px 18px; min-width: 0; }
+figure h3 { margin: 0; font-size: 16px; }
+figure .about { color: var(--ink-2); font-size: 13px; margin: 2px 0 12px; line-height: 1.4; }
+.bar { display: grid; grid-template-columns: 112px 1fr; gap: 10px; align-items: center; font-size: 13px; padding: 5px 0; border-radius: 4px; }
+.bar .name { text-align: right; line-height: 1.2; }
+.bar .track { display: flex; align-items: center; gap: 7px; border-left: 1px solid var(--axis); height: 18px; min-width: 0; }
+.bar .fill { height: 14px; border-radius: 0 4px 4px 0; background: var(--rest); flex: none; transition: width 180ms ease; }
+.bar.own .fill { background: var(--accent); }
+.bar.pg .fill { background: var(--accent-2); }
+.bar.own .name { font-weight: 600; }
+.bar .val { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink); font-size: 12.5px; }
+.bar:hover .fill { filter: brightness(1.1); }
+details { background: var(--surface); border: 1px solid var(--grid); border-radius: 10px; margin: 12px 0; }
+summary { cursor: pointer; padding: 12px 18px; font-weight: 600; }
+summary small { font-weight: 400; color: var(--ink-2); font-size: 13px; margin-left: 6px; }
+.scroll, .wide { overflow-x: auto; }
+.scroll { padding: 0 18px 16px; }
+table { border-collapse: collapse; font-size: 14px; width: 100%; }
+th { text-align: left; font-weight: 600; vertical-align: bottom; }
+th, td { padding: 7px 10px; border-bottom: 1px solid var(--grid); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.q { font-variant-numeric: tabular-nums; border-collapse: separate; border-spacing: 3px; min-width: 580px; }
+.q th, .q td { border: 0; padding: 7px 10px; text-align: right; font-size: 13px; }
+.q th:first-child, .q td:first-child { text-align: left; font-weight: 500; }
+.q td.cell { border-radius: 4px; text-align: right; font-weight: 600; }
+.f1 { background: var(--f1); } .f2 { background: var(--f2); } .f3 { background: var(--f3); } .n0 { background: var(--n0); }
+.hero-stat { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 22px 0 8px; }
+.stat { background: var(--surface); border: 1px solid var(--grid); border-radius: 10px; padding: 14px 16px; }
+.stat .k { font-size: 12px; color: var(--ink-2); text-transform: uppercase; letter-spacing: 0.05em; }
+.stat .v { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.stat .s { font-size: 12.5px; color: var(--ink-2); margin-top: 2px; }
+.callout { background: var(--surface); border: 1px solid var(--grid); border-left: 3px solid var(--accent); border-radius: 8px; padding: 12px 16px; max-width: 740px; font-size: 14.5px; margin: 16px 0; }
+footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--grid); color: var(--ink-2); font-size: 13.5px; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>Isogi: a streaming feature store in Rust, measured</h1>
+  <p>Isogi computes real-time rolling-window ML features in a single Rust binary backed by the PostgreSQL you already run — with embedded DuckDB (default) or ClickHouse for leak-free point-in-time training joins. No Flink, no Spark, no Redis.</p>
+  <p class="note">Status: <code>v0.1.0-alpha</code> · Apache-2.0 · Zero external trackers on this page · Benchmarks verified against Feast 0.69.0 on identical PostgreSQL 16 instances.</p>
+  <nav>
+    <a href="#online">Online serving</a>
+    <a href="#footprint">Footprint &amp; writes</a>
+    <a href="#matrix">Speedup matrix</a>
+    <a href="#design">How it works</a>
+    <a href="#feast">Differences from Feast</a>
+    <a href="#method">Method &amp; caveats</a>
+    <a href="https://github.com/isogi-dev/isogi">GitHub ↗</a>
+  </nav>
+</header>
+
+<section class="hero-stat" id="heroStats"></section>
+
+<div class="filters" role="region" aria-label="Benchmark filters">
+  <fieldset id="envFilter">
+    <legend>Machine</legend>
+    <label><input type="radio" name="env" value="ci" checked><span>ubuntu-latest (4 vCPU CI)</span></label>
+    <label><input type="radio" name="env" value="mac"><span>Apple M5 Pro</span></label>
+  </fieldset>
+  <fieldset id="concFilter">
+    <legend>Concurrency</legend>
+    <label><input type="radio" name="conc" value="1"><span>c = 1</span></label>
+    <label><input type="radio" name="conc" value="16"><span>c = 16</span></label>
+    <label><input type="radio" name="conc" value="64" checked><span>c = 64</span></label>
+  </fieldset>
+  <fieldset id="metricFilter">
+    <legend>Metric</legend>
+    <label><input type="radio" name="metric" value="qps" checked><span>QPS</span></label>
+    <label><input type="radio" name="metric" value="p50"><span>p50 ms</span></label>
+    <label><input type="radio" name="metric" value="p99"><span>p99 ms</span></label>
+  </fieldset>
+</div>
+
+<h2 id="online">Online serving (100,000 entities)</h2>
+<p>Real localhost TCP HTTP/1.1 keep-alive requests from the same Rust load generator (<code>http_bench.rs</code>, <code>TCP_NODELAY</code>). Feast is tuned with <code>--workers 4 --no-access-log --max-requests 0 --gc-freeze</code> so workers never restart mid-run.</p>
+<div class="cards" id="onlineCards"></div>
+
+<details>
+  <summary>All online serving rows <small id="onlineSummaryEnv"></small></summary>
+  <div class="scroll">
+    <table id="onlineTable">
+      <thead>
+        <tr>
+          <th>Keys / req</th>
+          <th class="num">Conc</th>
+          <th class="num">Isogi PG QPS</th>
+          <th class="num">PG p50 / p99</th>
+          <th class="num">Isogi cache QPS</th>
+          <th class="num">Cache p50 / p99</th>
+          <th class="num">Feast QPS</th>
+          <th class="num">Feast p50 / p99</th>
+          <th class="num">Cache vs Feast</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</details>
+
+<h2 id="footprint">Footprint &amp; write throughput</h2>
+<p>Cold startup measures time from process spawn until <code>/health</code> responds 200. Loaded RSS includes 100,000 active entity sliding windows in memory for Isogi.</p>
+<div class="cards" id="footprintCards"></div>
+
+<h2 id="matrix">Speedup matrix (Isogi vs Feast 0.69.0)</h2>
+<p>Each cell shows how many times higher QPS Isogi achieves relative to Feast 0.69.0 at the same keys-per-request and concurrency. Darker blue means a larger multiple.</p>
+<div class="wide">
+  <table class="q" id="ratioMatrix">
+    <thead>
+      <tr>
+        <th>Workload</th>
+        <th>PG-only · c=1</th>
+        <th>PG-only · c=16</th>
+        <th>PG-only · c=64</th>
+        <th>--read-cache · c=1</th>
+        <th>--read-cache · c=16</th>
+        <th>--read-cache · c=64</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</div>
+
+<h2 id="design">How it works</h2>
+<p>Every request flows through a small set of direct components with no JVM, no distributed stream coordinator, and no separate cache cluster to operate.</p>
+
+<h3>1. Tiled 1-minute sliding windows</h3>
+<p>Each entity keeps only non-empty time buckets in a <code>BTreeMap</code> covering <code>[max_tile - (W - T) ..= max_tile]</code>. Exact <code>sum</code>, <code>count</code>, <code>avg</code>, <code>min</code>, and <code>max</code> fold incrementally per tile, and late events inside the window update the right bucket without re-scanning raw history. Per-feature <code>where:</code> predicates and sparse HyperLogLog sketches (<code>approx_distinct</code>, deterministic FNV-1a + SplitMix64 hash) serialize compactly into Postgres checkpoints so restarts resume cleanly.</p>
+
+<h3>2. Why Postgres PK order gave a 17× win</h3>
+<div class="callout">
+  Reordering <code>online_features</code> primary key from <code>(feature_view, entity_key)</code> to <strong><code>(entity_key, feature_view)</code></strong> cut 100-key <code>EXPLAIN ANALYZE</code> execution time from <strong>14.899 ms</strong> (<code>99,900</code> rows discarded, <code>2,625</code> buffer hits) to <strong>0.886 ms</strong> (<code>0</code> rows discarded, <code>319</code> buffer hits).
+</div>
+<p>With one or a few feature views spanning 100k+ entities, Postgres can misestimate selectivity on <code>feature_view = $1</code> and fall back to a bitmap scan. Putting <code>entity_key</code> first forces direct B-tree point seeks — and also powers single-round-trip multi-view reads via <code>POST /v1/features/online/batch</code>.</p>
+
+<h3>3. Atomic ingest with transactional outbox &amp; dedup</h3>
+<p>Each <code>POST /v1/ingest</code> batch acquires an ingest lock, mutates the in-memory engine with a rollback snapshot, and commits <code>online_features</code>, <code>engine_tile_state</code>, <code>offline_outbox</code>, and optional <code>ingest_dedup</code> rows in <strong>one Postgres transaction</strong>. If the commit fails, touched entities revert in memory so retries never double-count. When no event carries <code>event_id</code>, dedup queries are skipped completely.</p>
+
+<h3>4. Optional 64-shard read-through cache</h3>
+<p>For single-node deployments, <code>--read-cache</code> adds a bounded, sharded <code>RwLock</code> cache in front of Postgres. Writes update the cache only after Postgres <code>COMMIT</code> succeeds; cache misses always load the full feature vector so subset queries never poison cached entries; stale <code>event_ts_ms</code> writes are rejected.</p>
+
+<h3>5. Leak-free offline joins &amp; pluggable storage</h3>
+<p>A background drainer flushes <code>offline_outbox</code> idempotently by <code>outbox_id</code> into either embedded <strong>DuckDB</strong> (default, Arrow <code>RecordBatch</code> appender) or <strong>ClickHouse</strong> (<code>ReplacingMergeTree</code> over HTTP). Both support native <code>ASOF LEFT JOIN</code> with deterministic same-millisecond tie-breaking (<code>QUALIFY row_number()</code> in DuckDB, <code>argMax(features_json, outbox_id)</code> in ClickHouse), streaming Parquet export (<code>isogi materialize</code>), and batch label joins (<code>isogi join</code>).</p>
+
+<h3>6. What it is built from</h3>
+<p>Six small Rust crates under <code>crates/</code>: <code>core</code> (config, validation, types), <code>engine</code> (tiled windows, filters, HLL), <code>store-online</code> (<code>sqlx</code> Postgres), <code>store-offline</code> (DuckDB + Arrow / ClickHouse HTTP), <code>server</code> (Axum HTTP, cache, lock-free Prometheus <code>/metrics</code>), and <code>cli</code> (<code>apply</code>, <code>serve</code>, <code>materialize</code>, <code>join</code>). Compiles to a single ~15–19 MB binary with structured <code>tracing</code> logs.</p>
+
+<h2 id="feast">Differences from Feast</h2>
+<div class="wide">
+  <table>
+    <thead>
+      <tr>
+        <th>Capability</th>
+        <th>Isogi (v0.1.0-alpha)</th>
+        <th>Feast 0.69.0</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>Runtime &amp; artifact</td><td>Single Rust binary (15.3 MB macOS / 18.9 MB Linux)</td><td>Python runtime + dependencies (~524–562 MB venv)</td></tr>
+      <tr><td>Rolling-window aggregations</td><td>Built-in (<code>sum</code>, <code>count</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>approx_distinct</code>, <code>where</code>)</td><td>Requires external engine (Spark / Flink / custom push)</td></tr>
+      <tr><td>Online store</td><td>PostgreSQL (mandatory) + optional <code>--read-cache</code></td><td>Pluggable (Redis, Postgres, DynamoDB, etc.)</td></tr>
+      <tr><td>Offline store</td><td>DuckDB (default) or ClickHouse, native <code>ASOF LEFT JOIN</code></td><td>Pluggable (File, BigQuery, Snowflake, Redshift, etc.)</td></tr>
+      <tr><td>Kafka / Redpanda ingest</td><td><code>isogi-kafka-connect</code> plugin + Redpanda Connect YAML</td><td>Push API / custom consumer</td></tr>
+      <tr><td>Idempotency &amp; recovery</td><td>Atomic PG tx + <code>event_id</code> dedup + outbox + tile checkpoints</td><td>Per-store semantics; external stream state</td></tr>
+      <tr><td>Freshness TTL &amp; alerting</td><td>View <code>ttl</code>, per-request <code>max_age</code>, <code>null_if_stale</code>, Prometheus stale counter</td><td>TTL on FeatureView; external monitoring</td></tr>
+      <tr><td>Ecosystem maturity</td><td>Early alpha, narrow focused scope</td><td>Mature LF AI &amp; Data project, broad connectors &amp; SDKs</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="method">Method &amp; caveats</h2>
+<p>The people who built Isogi also built this comparison. Take that into account.</p>
+<ul>
+  <li><strong>Write path differs fundamentally:</strong> Isogi computes rolling 1h tiled aggregations, updates Postgres (<code>online_features</code> + <code>engine_tile_state</code>), and inserts durable <code>offline_outbox</code> rows per HTTP batch. Feast's <code>materialize-incremental</code> path writes pre-aggregated Parquet rows directly into Postgres without computing aggregations.</li>
+  <li><strong>Encoding differs:</strong> Isogi stores one <code>JSONB</code> row per entity; Feast stores and decodes serialized protobuf values in Python. Multi-key tail latency in Feast is dominated by per-entity Python decoding.</li>
+  <li><strong>What is not measured yet:</strong> Remote network Postgres RTT, TLS, authentication, horizontal sharding, or Feast gRPC serving (<code>--type grpc</code>).</li>
+  <li><strong>Fairness settings:</strong> <code>VACUUM ANALYZE</code> is run on both schemas after seeding to prevent mid-benchmark autovacuum spikes. Feast runs with <code>--workers 4 --no-access-log --max-requests 0 --gc-freeze</code> (default <code>--max-requests 1000</code> restarts workers mid-run).</li>
+  <li><strong>Reproduce &amp; raw logs:</strong> <a href="https://github.com/isogi-dev/isogi/tree/main/benchmarks"><code>benchmarks/</code></a>, <a href="https://github.com/isogi-dev/isogi/blob/main/crates/server/examples/http_bench.rs"><code>http_bench.rs</code></a>, and public GitHub Actions run <a href="https://github.com/isogi-dev/isogi/actions/runs/50863455552"><code>50863455552</code></a> (commit <code>a964052</code>).</li>
+</ul>
+
+<footer>
+  Isogi is open source under the <a href="https://github.com/isogi-dev/isogi/blob/main/LICENSE">Apache License 2.0</a>.
+  Also see <a href="https://github.com/isogi-dev/isogi-kafka-connect"><code>isogi-kafka-connect</code></a> (Kafka Connect plugin, Redpanda Connect pipeline, and daily DuckDB + ClickHouse E2E CI) and the <a href="https://github.com/isogi-dev/isogi/tree/main/examples/fraud-demo">Real-Time Fraud Radar</a> demo.
+</footer>
+
+</main>
+
+<script>
+const DATA = {
+  ci: {
+    label: "GitHub Actions ubuntu-latest · 4 vCPU x86_64 · Postgres 16 Docker · run 50863455552",
+    footprint: [
+      { title: "Artifact size", about: "Deploy footprint (lower is better)", unit: "MB", lower: true,
+        rows: [
+          { name: "Isogi", cls: "own", val: 18.9 },
+          { name: "Feast 0.69.0", cls: "rest", val: 562.2 }
+        ]
+      },
+      { title: "Cold startup", about: "Spawn to /health 200 (lower is better)", unit: "ms", lower: true,
+        rows: [
+          { name: "Isogi (cache)", cls: "own", val: 51.8 },
+          { name: "Isogi (PG)", cls: "pg", val: 54.5 },
+          { name: "Feast (4w)", cls: "rest", val: 3684.8 }
+        ]
+      },
+      { title: "Loaded RSS", about: "Memory after 100k entities (lower is better)", unit: "MB", lower: true,
+        rows: [
+          { name: "Isogi (PG)", cls: "pg", val: 227.7 },
+          { name: "Isogi (cache)", cls: "own", val: 287.9 },
+          { name: "Feast (4w)", cls: "rest", val: 951.4 }
+        ]
+      },
+      { title: "Write throughput", about: "Raw events/s vs pre-agg rows/s (higher is better)", unit: "/s", lower: false,
+        rows: [
+          { name: "Isogi (cache)", cls: "own", val: 14139 },
+          { name: "Isogi (PG)", cls: "pg", val: 13398 },
+          { name: "Feast (4w)", cls: "rest", val: 8195 }
+        ]
+      }
+    ],
+    online: [
+      { keys: 1, conc: 1,  pg: [3069, 0.32, 0.51],  cache: [21231, 0.05, 0.07], feast: [809, 1.12, 1.48] },
+      { keys: 1, conc: 16, pg: [10845, 1.20, 5.77], cache: [102994, 0.13, 0.51], feast: [2204, 5.83, 20.54] },
+      { keys: 1, conc: 64, pg: [13174, 4.70, 7.92], cache: [130710, 0.43, 1.42], feast: [2259, 24.98, 79.84] },
+      { keys: 10, conc: 1,  pg: [2649, 0.36, 0.65],  cache: [25028, 0.04, 0.06], feast: [644, 1.52, 1.81] },
+      { keys: 10, conc: 16, pg: [8961, 1.69, 3.80],  cache: [74788, 0.19, 0.50], feast: [1807, 8.43, 18.32] },
+      { keys: 10, conc: 64, pg: [10061, 6.22, 8.95], cache: [96178, 0.65, 1.28], feast: [1433, 36.36, 137.02] },
+      { keys: 100, conc: 1,  pg: [1107, 0.88, 1.35],  cache: [9983, 0.10, 0.13],  feast: [234, 4.24, 4.68] },
+      { keys: 100, conc: 16, pg: [3243, 4.70, 9.00],  cache: [27464, 0.55, 1.03], feast: [473, 27.31, 86.03] },
+      { keys: 100, conc: 64, pg: [3507, 17.36, 26.09], cache: [27069, 2.03, 4.62], feast: [508, 103.63, 337.72] }
+    ]
+  },
+  mac: {
+    label: "Apple M5 Pro · 48 GB RAM · Homebrew Postgres 16.16 · macOS 27.2.1",
+    footprint: [
+      { title: "Artifact size", about: "Deploy footprint (lower is better)", unit: "MB", lower: true,
+        rows: [
+          { name: "Isogi", cls: "own", val: 15.3 },
+          { name: "Feast 0.69.0", cls: "rest", val: 523.9 }
+        ]
+      },
+      { title: "Cold startup", about: "Spawn to /health 200 (lower is better)", unit: "ms", lower: true,
+        rows: [
+          { name: "Isogi (cache)", cls: "own", val: 55.9 },
+          { name: "Isogi (PG)", cls: "pg", val: 61.1 },
+          { name: "Feast (4w)", cls: "rest", val: 1546.4 }
+        ]
+      },
+      { title: "Loaded RSS", about: "Memory after 100k entities (lower is better)", unit: "MB", lower: true,
+        rows: [
+          { name: "Isogi (PG)", cls: "pg", val: 179.0 },
+          { name: "Isogi (cache)", cls: "own", val: 244.9 },
+          { name: "Feast (4w)", cls: "rest", val: 513.6 }
+        ]
+      },
+      { title: "Write throughput", about: "Raw events/s vs pre-agg rows/s (higher is better)", unit: "/s", lower: false,
+        rows: [
+          { name: "Isogi (PG)", cls: "pg", val: 56771 },
+          { name: "Isogi (cache)", cls: "own", val: 56129 },
+          { name: "Feast (4w)", cls: "rest", val: 23570 }
+        ]
+      }
+    ],
+    online: [
+      { keys: 1, conc: 1,  pg: [11165, 0.08, 0.23], cache: [26043, 0.03, 0.08], feast: [1641, 0.52, 1.95] },
+      { keys: 1, conc: 16, pg: [33489, 0.44, 0.57], cache: [193193, 0.08, 0.14], feast: [8236, 1.75, 5.13] },
+      { keys: 1, conc: 64, pg: [34598, 1.79, 2.10], cache: [184605, 0.31, 0.56], feast: [6610, 8.20, 26.80] },
+      { keys: 10, conc: 1,  pg: [8378, 0.12, 0.14],  cache: [36277, 0.03, 0.04], feast: [616, 1.44, 3.79] },
+      { keys: 10, conc: 16, pg: [31582, 0.50, 0.64], cache: [166829, 0.09, 0.16], feast: [1660, 8.76, 21.07] },
+      { keys: 10, conc: 64, pg: [31153, 2.02, 2.23], cache: [172599, 0.32, 0.60], feast: [1894, 30.23, 80.53] },
+      { keys: 100, conc: 1,  pg: [2043, 0.49, 0.53],  cache: [17820, 0.06, 0.07], feast: [108, 9.07, 12.99] },
+      { keys: 100, conc: 16, pg: [18479, 0.83, 1.18], cache: [103946, 0.14, 0.26], feast: [248, 60.41, 115.39] },
+      { keys: 100, conc: 64, pg: [21635, 2.74, 3.52], cache: [117172, 0.43, 0.68], feast: [259, 230.53, 446.12] }
+    ]
+  }
+};
+
+const fmtNum = n => n >= 1000 ? Math.round(n).toLocaleString("en-US") : (Number.isInteger(n) ? String(n) : n.toFixed(n < 10 ? 2 : 1));
+const ratioCls = r => r >= 40 ? "f3" : (r >= 10 ? "f2" : (r >= 2 ? "f1" : "n0"));
+
+function state() {
+  return {
+    env: document.querySelector('input[name="env"]:checked').value,
+    conc: Number(document.querySelector('input[name="conc"]:checked').value),
+    metric: document.querySelector('input[name="metric"]:checked').value
+  };
+}
+
+function barCard(title, about, rows, fmt) {
+  const maxVal = Math.max(...rows.map(r => r.val), 1e-6);
+  const items = rows.map(r => {
+    const pct = Math.max(2, (r.val / maxVal) * 74);
+    return `<div class="bar ${r.cls}">
+      <div class="name">${r.name}</div>
+      <div class="track">
+        <div class="fill" style="width:${pct.toFixed(1)}%"></div>
+        <span class="val">${fmt(r.val)}</span>
+      </div>
+    </div>`;
+  }).join("");
+  return `<figure><h3>${title}</h3><p class="about">${about}</p>${items}</figure>`;
+}
+
+function render() {
+  const { env, conc, metric } = state();
+  const d = DATA[env];
+
+  const peak1 = d.online.find(r => r.keys === 1 && r.conc === 64);
+  const peak100 = d.online.find(r => r.keys === 100 && r.conc === 64);
+  const sizeRatio = (d.footprint[0].rows[1].val / d.footprint[0].rows[0].val).toFixed(1);
+  const startRatio = (d.footprint[1].rows[2].val / d.footprint[1].rows[0].val).toFixed(0);
+  document.getElementById("heroStats").innerHTML = `
+    <div class="stat"><div class="k">Deploy binary</div><div class="v">${d.footprint[0].rows[0].val} MB</div><div class="s">${sizeRatio}× smaller than Feast venv</div></div>
+    <div class="stat"><div class="k">Cold startup</div><div class="v">${d.footprint[1].rows[0].val} ms</div><div class="s">${startRatio}× faster than Feast (4w)</div></div>
+    <div class="stat"><div class="k">1-key peak (c=64)</div><div class="v">${fmtNum(peak1.cache[0])} QPS</div><div class="s">${(peak1.cache[0] / peak1.feast[0]).toFixed(1)}× Feast · p99 ${peak1.cache[2].toFixed(2)} ms</div></div>
+    <div class="stat"><div class="k">100-key peak (c=64)</div><div class="v">${fmtNum(peak100.cache[0])} QPS</div><div class="s">${(peak100.cache[0] / peak100.feast[0]).toFixed(1)}× Feast · p99 ${peak100.cache[2].toFixed(2)} ms</div></div>
+  `;
+
+  const mIdx = metric === "qps" ? 0 : (metric === "p50" ? 1 : 2);
+  const about = metric === "qps" ? `Requests / second at c=${conc} (higher is better)` : `${metric} latency in ms at c=${conc} (lower is better)`;
+  const fmt = metric === "qps" ? v => `${fmtNum(v)}/s` : v => `${v.toFixed(2)} ms`;
+  document.getElementById("onlineCards").innerHTML = [1, 10, 100].map(keys => {
+    const r = d.online.find(x => x.keys === keys && x.conc === conc);
+    const rows = [
+      { name: "Isogi (cache)", cls: "own", val: r.cache[mIdx] },
+      { name: "Isogi (PG)", cls: "pg", val: r.pg[mIdx] },
+      { name: "Feast (4w)", cls: "rest", val: r.feast[mIdx] }
+    ];
+    return barCard(`${keys} ${keys === 1 ? "key" : "keys"} / request`, about, rows, fmt);
+  }).join("");
+
+  document.getElementById("onlineSummaryEnv").textContent = d.label;
+  document.querySelector("#onlineTable tbody").innerHTML = d.online.map(r => `
+    <tr>
+      <td>${r.keys}</td>
+      <td class="num">${r.conc}</td>
+      <td class="num">${fmtNum(r.pg[0])}</td>
+      <td class="num">${r.pg[1].toFixed(2)} / ${r.pg[2].toFixed(2)} ms</td>
+      <td class="num"><strong>${fmtNum(r.cache[0])}</strong></td>
+      <td class="num">${r.cache[1].toFixed(2)} / ${r.cache[2].toFixed(2)} ms</td>
+      <td class="num">${fmtNum(r.feast[0])}</td>
+      <td class="num">${r.feast[1].toFixed(2)} / ${r.feast[2].toFixed(2)} ms</td>
+      <td class="num"><strong>${(r.cache[0] / r.feast[0]).toFixed(1)}×</strong></td>
+    </tr>
+  `).join("");
+
+  document.getElementById("footprintCards").innerHTML = d.footprint.map(f =>
+    barCard(f.title, f.about, f.rows, v => f.unit === "/s" ? `${fmtNum(v)}/s` : `${v.toFixed(1)} ${f.unit}`)
+  ).join("");
+
+  document.querySelector("#ratioMatrix tbody").innerHTML = [1, 10, 100].map(keys => {
+    const c1 = d.online.find(x => x.keys === keys && x.conc === 1);
+    const c16 = d.online.find(x => x.keys === keys && x.conc === 16);
+    const c64 = d.online.find(x => x.keys === keys && x.conc === 64);
+    const vals = [
+      c1.pg[0] / c1.feast[0], c16.pg[0] / c16.feast[0], c64.pg[0] / c64.feast[0],
+      c1.cache[0] / c1.feast[0], c16.cache[0] / c16.feast[0], c64.cache[0] / c64.feast[0]
+    ];
+    return `<tr><td>${keys} ${keys === 1 ? "key" : "keys"} / req</td>${
+      vals.map(v => `<td class="cell ${ratioCls(v)}">${v.toFixed(1)}×</td>`).join("")
+    }</tr>`;
+  }).join("");
+}
+
+document.querySelectorAll(".filters input").forEach(el => el.addEventListener("change", render));
+render();
+</script>
+</body>
+</html>

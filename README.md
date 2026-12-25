@@ -246,7 +246,7 @@ A full-stack daily E2E test (`Apache Kafka 4.4 KRaft` → `Kafka Connect` plugin
 
 ## Benchmarks (Isogi vs Feast 0.69.0, 100k entities, same Postgres 16)
 
-Tested over real localhost TCP HTTP/1.1 keep-alive with Feast tuned (`--workers 4 --no-access-log --max-requests 0 --gc-freeze`) — full table, specs, and caveats in [benchmarks/README.md](benchmarks/README.md).
+Tested over real localhost TCP HTTP/1.1 keep-alive with Feast tuned (`--workers 4 --no-access-log --max-requests 0 --gc-freeze`) — see the interactive **[benchmark & architecture site](https://isogi-dev.github.io/isogi/)** ([docs/index.html](docs/index.html)) and full methodology in [benchmarks/README.md](benchmarks/README.md).
 
 | Metric | Isogi (PG) | Isogi (`--read-cache`) | Feast 0.69.0 (`4`w) |
 |---|---:|---:|---:|
